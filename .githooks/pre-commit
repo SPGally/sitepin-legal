@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Refuse commits on main. Agents work on type/NNN-slug branches only.
+if [ "$(git symbolic-ref --short -q HEAD)" = main ]; then
+  # The first commits of a new repo have nowhere else to go.
+  git rev-parse -q --verify refs/remotes/origin/main >/dev/null || exit 0
+  echo "BLOCKED: you are on main. Create a branch: scripts/agent claim <issue>, or git switch -c <type>/<slug>" >&2
+  exit 1
+fi
+# Project checks that must run on every commit go in .agentic/pre-commit (optional).
+hook="$(git rev-parse --show-toplevel)/.agentic/pre-commit"
+[ ! -x "$hook" ] || exec "$hook"

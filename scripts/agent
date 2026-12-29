@@ -1,0 +1,910 @@
+#!/usr/bin/env bash
+# Agent helper. Usage:
+#   scripts/agent next              list claimable issues (agent-ready, unclaimed, not held) ordered by milestone/wave.
+#                                   One that waits for an open issue or PR, by the Dependencies in its body or
+#                                   its latest **Spec** comment, or whose Dependencies cannot be read, is left
+#                                   out with the reason on stderr
+#   scripts/agent next --limit N    how many to list (default 5). It stops once it has them, or once it has read the
+#                                   comments of six times as many (forty times while it has found none), and says
+#                                   how many it did not check. Says so when two issues wait for each other
+#   scripts/agent next --epic <N or owner/repo#N>  only the parts of that epic (an issue with sub-issues), however deep
+#   scripts/agent next --milestone "<title or #number>"  only that milestone's issues; matches
+#                                   the full title, the title's first word (M21), or an explicit
+#                                   milestone number. A bare number is refused, and a value
+#                                   matching more than one milestone (or none) is refused, checked
+#                                   against the milestones list, not the claimable issues
+#   scripts/agent claim <N>         claim issue N, create branch. If another machine claimed it
+#                                   in the same few seconds, the earlier claim keeps it and this
+#                                   prints `TAKEN` and exits 1: take another issue. (Refuses to run in the
+#                                   repository's primary checkout; use `worktree` instead,
+#                                   or AGENTIC_ALLOW_SHARED_CHECKOUT=1 for the owner's own use)
+#                                   --again: this work session claimed it, its coder failed and no PR is
+#                                   open, so claim it afresh on a new branch. Any other claim is refused
+#   scripts/agent pr [body|@file|-] push current branch and open a PR from the template;
+#                                   an optional body argument (same @file/-/text expansion
+#                                   as `comment`) supplies the real "What changed / How
+#                                   verified / Out of scope / Handoff" content, replacing the
+#                                   template's placeholder sections after Fixes#/Agent:
+#   scripts/agent pr --part-of [body|@file|-]   same, but writes "Refs #N" instead of "Fixes #N"
+#                                   so merging delivers part of the issue without closing it.
+#                                   Re-running `pr` on a PR already marked Refs keeps
+#                                   Refs; pass --fixes to switch it back to Fixes deliberately.
+#   scripts/agent pr-body <N> <text|@file|->   replace the WHOLE body of existing PR N over REST
+#                                   (PATCH pulls/N); the only sanctioned way to edit a PR body
+#                                   after creation (never `gh pr edit`). Same @file/-/text
+#                                   expansion as `comment`. Refuses a body without a filled
+#                                   `Agent:`, `Fixes/Refs #N`, `Handoff:` and `Support article:` line, like `pr`.
+#                                   Send the full body (read the current one with
+#                                   `gh api repos/OWNER/NAME/pulls/N --jq .body`), keeping
+#                                   `Fixes #`/`Agent:`; use it on a fix round to add the line.
+#   scripts/agent setup | check | check-full
+#                                   run this project's setup, fast checks or full checks, as set
+#                                   in .agentic/config.sh. Exit 3 = not configured, which is not a pass.
+#   scripts/agent check-body <text|@file|->  check a PR body the way `pr` and CI do
+#   scripts/agent guard-main        find commits that reached main without a pull request, and open a
+#                                   revert PR and an issue for each. With GUARD_MAIN=yes, next and
+#                                   claim run it first
+#   scripts/agent kill-tests        stop THIS worktree's own stuck test run: finds test
+#                                   processes whose working directory is this worktree and kills
+#                                   those PIDs only. Never use pkill/killall by pattern.
+#   scripts/agent handoff "<msg>"   comment on the pinned handoff issue
+#   scripts/agent issue "<title>" <body|@file|-> --kind bug|improvement [--area X] [--size S|M|L] [--needs-spec] [--label L]...
+#                                   file a labelled, agent-ready issue over REST; prints its number
+#   scripts/agent comment <N> <text|@file|->   post a signed comment on issue/PR N (the ONLY way
+#                                   agents post comments; @file reads the file, - reads stdin)
+#   `comment`/`pr`/`resume` warn to stderr if this checkout's tooling scripts differ from
+#   origin/main -- a per-fix worktree (`resume`) runs whatever copy of this file the
+#   PR branch itself carries, which can predate a tooling fix merged to main since; prefer
+#   running these via the primary checkout's script path.
+#   scripts/agent show <N>          print issue or PR N for an agent to read: title, labels, body and
+#                                   the comments of trusted authors (TRUSTED_ASSOCIATIONS), framed as
+#                                   quoted data. Every other comment is one line naming its author.
+#                                   Agents read issues and PRs this way, never with raw `gh`.
+#   scripts/agent show <N> --last K only the last K comments (hidden ones count and are named)
+#   scripts/agent handoff-read [K]  `show --last K` on the handoff issue in .github/HANDOFF_ISSUE
+#                                   (K defaults to 3): how agents read the handoff at session start
+#   scripts/agent mine              your open PRs: fix-needed | fixed-awaiting-review | awaiting-review | waiting-owner
+#                                   | fixing:<M> (a coder on machine M holds the fix lock right now)
+#   scripts/agent resume <N>        take the fixing:<Machine> lock on PR N, switch to its branch and print
+#                                   the reviewer's change list; refuses if another machine holds the lock
+#                                   (also refuses to run in the primary checkout, same as `claim`)
+#                                   refuses, changing nothing, once the PR has been sent back three times,
+#                                   unless the owner has decided since the last time (scripts/review decide
+#                                   N decided) or a reviewer has approved it since (merge-stuck)
+#                                   --hands-off: `/work hands-off` only, the one extra round after the third
+#                                   switches auto-merge off first if the PR has it on, and
+#                                   prints why such a PR could not merge
+#   scripts/agent answer <N> <text|@file|->   record the owner's decision on issue N, drop needs-owner and
+#                                   put the issue back in the queue (a PR: scripts/review decide N decided).
+#                                   An issue still labelled needs-spec (and not agent-ready) goes back
+#                                   to intake instead: no agent-ready label is added
+#                                   answer N --yours <text>: decided, but the rest is the owner's to do, so
+#                                   owner-only replaces needs-owner and agents leave it alone
+#                                   answer N --back <text>: the owner has done it; owner-only comes off too
+#   scripts/agent decide-for-owner <N> <text|@file|->   `/work hands-off` only: record that the recommended
+#                                   option was taken on issue or PR N, label it auto-decided and put it back
+#                                   in the queue. Refuses an owner-only or blocked item, an outsider's, and a
+#                                   PR that changes protected files
+#   scripts/agent intake list       open needs-spec issues intake may take (not agent-ready, claimed,
+#                                   needs-owner, blocked or owner-only), oldest first. agent-ready wins:
+#                                   such an issue is the coders' even if needs-spec is still on it
+#   scripts/agent part <epic> <N>   make issue N a part (a GitHub sub-issue) of an epic, which is any issue
+#   scripts/agent intake <N> split <text|@file|->   the issue is too big for one PR: file each "## Part: <title>"
+#                                   section as a needs-spec issue and make it a part of N, which is then no
+#                                   longer work itself. "{part 1}" in a later part becomes that part's number.
+#                                   Run it again after a failure: parts that exist are not made twice
+#   scripts/agent intake <N> accept|needs-info|reject <text|@file|-> [--risk low|medium|high]
+#                                   [--surface ui|security]... [--size S|M|L] [--area X]
+#                                   record the intake agent's outcome on a needs-spec issue. accept
+#                                   (needs --risk) posts one **Spec** comment with Scope, Out of scope,
+#                                   Acceptance tests, Files touched, Dependencies and Assumptions, swaps
+#                                   needs-spec for agent-ready, adds wave:1 if it has no wave, and the
+#                                   risk/surface/size/area labels. needs-info posts the questions and
+#                                   reject the case for closing; both add needs-owner and keep
+#                                   needs-spec. Refuses, posting nothing, an issue that is not
+#                                   needs-spec, is agent-ready, is claimed or is held (needs-owner,
+#                                   blocked, owner-only),
+#                                   and accept on an issue opened by an untrusted author until the
+#                                   owner has answered on it
+#   scripts/agent session [new]     this work session's ID and link; claims, comments and PRs record it
+#   scripts/agent release <N>       drop the fixing lock (comment <PR> does this for you after the fix-round comment)
+#   (next and claim refuse to run while you have a fix-needed PR)
+#   scripts/agent worktree <name> [model]   create the worktree .claude/worktrees/<name> inside the
+#                                            primary checkout (never beside the repository), with identity
+#                                            "<Project> <Machine> Coder-<name> <model>" (machine taken
+#                                            from the parent clone's AGENT_NAME); model defaults to "Sonnet 5"
+#   scripts/agent worktree-rm <name>  remove that worktree once its PR is merged
+#   scripts/agent worktree-migrate [--dry-run]   move worktrees that a version before 0.5.0 made beside
+#                                   the repository (../<prefix>-<name>) to .claude/worktrees/<name>.
+#                                   Keeps uncommitted work; skips one a process is working in. Run it
+#                                   once per machine after upgrading; safe to run again.
+#   scripts/agent worktree-sweep [--dry-run] [--agents]   remove every linked worktree that is
+#                                   merged into origin/main AND clean AND not in use; keeps dirty,
+#                                   unmerged, recent or unverifiable ones (fails closed). With
+#                                   --agents, only those /work's agents made, and one whose
+#                                   commits are on GitHub need not be merged. /work runs it.
+#   scripts/agent worktree-finished <path>   remove the worktree of a coder that has returned,
+#                                   unless it holds work that is not on GitHub. /work runs it.
+#                                   `handoff` also releases the current .claude/worktrees/ checkout
+#                                   when clean and pushed, so a fix round can check the branch out
+#                                   (AGENTIC_KEEP_WORKTREE=1 opts out).
+#   scripts/agent scratch [file]    print (creating it) this worktree's private scratch dir
+#                                   <worktree>/.agent-scratch (gitignored), or the path of
+#                                   <file> inside it. Write PR bodies and comments THERE, never
+#                                   to a shared scratchpad: each coder has its own worktree, so
+#                                   the path cannot collide. `pr` refuses an
+#                                   @file body outside this worktree; read_body also refuses an
+#                                   @file inside another worktree's .agent-scratch.
+#   scripts/agent primary-status    exit 0 and "clean: <path>" if the repository's primary
+#                                   checkout has no uncommitted changes; exit 1 and the diff
+#                                   otherwise. Callable from any worktree; the /work
+#                                   orchestrator runs this after every coder spawn as a
+#                                   safety net independent of is_primary_checkout.
+# Env: AGENT_NAME from .env.agent. DRY_RUN=1 prints gh commands instead of running them.
+# The GitHub Project board (Agent/Status fields) is no longer updated from here: GitHub
+# Projects v2 has no REST API, only GraphQL, and GraphQL shares a separate, easily-exhausted
+# rate-limit budget from the REST budget these scripts otherwise use. Issue
+# labels (claimed, changes-requested, needs-owner) and PR state remain the source of truth.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+[ -z "${AGENT_NAME:-}" ] && [ -f "$ROOT/.env.agent" ] && source "$ROOT/.env.agent"   # env var wins over the file
+# machine_of (and the per-PR fixing:<Machine> lock) live in scripts/lib/lock.sh; its
+# REST calls need $REPO, which is set further down, but nothing calls them before then.
+source "$ROOT/scripts/lib/config.sh"
+source "$ROOT/scripts/lib/lock.sh"
+source "$ROOT/scripts/lib/session.sh"
+source "$ROOT/scripts/lib/claims.sh"
+source "$ROOT/scripts/lib/trust.sh"
+source "$ROOT/scripts/lib/worktree-sweep.sh"
+# is_primary_checkout: true (rc 0) when the current working tree is the repository's
+# primary checkout rather than a linked worktree (`git worktree add`). A linked worktree's
+# git-dir is `<primary-git-dir>/worktrees/<name>`, distinct from the shared common-dir; the
+# primary checkout's git-dir *is* the common-dir. Used to stop `scripts/agent claim` and
+# `scripts/agent resume` from switching branches in the owner's own shared checkout.
+is_primary_checkout() {
+  local gitdir commondir
+  gitdir=$(git rev-parse --git-dir 2>/dev/null) || return 1
+  commondir=$(git rev-parse --git-common-dir 2>/dev/null) || return 1
+  gitdir=$(cd "$gitdir" && pwd)
+  commondir=$(cd "$commondir" && pwd)
+  [ "$gitdir" = "$commondir" ]
+}
+# refuse_shared_checkout: shared guard for `claim` and `resume`, both of which switch branches.
+# Checked first, before any REST call or `gate`, since it is decided purely from local git
+# state and a refusal here should never spend rate-limited API calls on a request we are
+# about to reject anyway.
+refuse_shared_checkout() {
+  if is_primary_checkout && [ "${AGENTIC_ALLOW_SHARED_CHECKOUT:-}" != 1 ]; then
+    echo "STOP: this is the repository's primary checkout, not an isolated worktree."
+    echo "Coders must never switch this checkout's branch (it is the owner's own clone)."
+    echo "Create an isolated worktree instead: scripts/agent worktree <name> [model]"
+    echo "(the owner's own use only: set AGENTIC_ALLOW_SHARED_CHECKOUT=1 to override.)"
+    return 1
+  fi
+}
+# primary_checkout_path is in scripts/lib/worktree-sweep.sh.
+# primary_checkout_dirty: prints `git status --porcelain` for the repository's primary
+# checkout (empty = clean). Unlike is_primary_checkout/refuse_shared_checkout, which only
+# stop `claim`/`resume` from switching branches there, this catches uncommitted
+# changes left by any command — e.g. a `pnpm add`/`uv add` run with the wrong cwd, which
+# never goes through scripts/agent at all. Callable from any worktree, so the
+# orchestrator can run it as a post-spawn safety net without needing to be in the primary
+# checkout itself. Untracked files are excluded (--untracked-files=no): the primary
+# checkout routinely carries pre-existing, unrelated untracked files (a stray local note,
+# an unhidden `.claude/worktrees/` on a machine without a `.git/info/exclude` entry for it)
+# that no coder created, and's own goal is only to catch *unexpected* changes — the
+# tracked modifications a wrong-cwd `pnpm add`/`uv add` leaves behind (e.g.
+# apps/web/package.json, pnpm-lock.yaml), not ambient untracked noise.
+primary_checkout_dirty() {
+  local p
+  p="$(primary_checkout_path)" || return 1
+  [ -n "$p" ] || return 1
+  git -C "$p" status --porcelain --untracked-files=no 2>/dev/null
+}
+
+case "${1:-}" in
+  _machine) shift; machine_of "${1:-}"; exit 0;;   # test hook
+  _primary_checkout) is_primary_checkout && echo primary || echo linked; exit 0;;   # test hook
+  scratch)
+    top=$(git rev-parse --show-toplevel) || exit 1
+    dir="$top/.agent-scratch"
+    mkdir -p "$dir"
+    case "${2:-}" in
+      "") echo "$dir";;
+      */*|.|..) echo "scratch: file must be a bare name, not a path: $2" >&2; exit 1;;
+      *) echo "$dir/$2";;
+    esac
+    exit 0;;
+  setup|check|check-full)
+    # The project's own commands, from .agentic/config.sh, so agent files never name a toolchain.
+    case "$1" in setup) c="$SETUP_CMD";; check) c="$CHECK_CMD";; *) c="$CHECK_FULL_CMD";; esac
+    [ -n "$c" ] || { echo "$1: nothing configured in .agentic/config.sh; do not report it as passed" >&2; exit 3; }
+    cd "$(git rev-parse --show-toplevel)"
+    echo "+ $c"; bash -euo pipefail -c "$c"; exit $?;;
+  primary-status)
+    dirty="$(primary_checkout_dirty)" || { echo "cannot locate primary checkout" >&2; exit 1; }
+    if [ -n "$dirty" ]; then
+      echo "DIRTY: $(primary_checkout_path) has uncommitted changes:"
+      echo "$dirty"
+      exit 1
+    fi
+    echo "clean: $(primary_checkout_path)"
+    exit 0;;
+  kill-tests)
+    #: a broad `pkill -f "pytest -m unit"` killed other agents' runs. Match by PID and
+    # by the git worktree of its cwd == this worktree (not a path prefix: subagent worktrees
+    # nest inside the primary checkout, and sibling dirs can share a name prefix).
+    have_lsof=0
+    command -v lsof >/dev/null 2>&1 && have_lsof=1
+    if [ "$have_lsof" = 0 ] && [ ! -d /proc/self ]; then
+      echo "kill-tests needs lsof (or /proc) to read process working directories; neither is available" >&2
+      exit 1
+    fi
+    root_real="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)"
+    [ -n "$root_real" ] || { echo "kill-tests: $ROOT is not a git worktree" >&2; exit 1; }
+    killed=0
+    # Any non-zero exit from here on says why; never exit 1 silently.
+    trap 'rc=$?; [ "$rc" != 0 ] && echo "kill-tests: failed with exit status $rc (line $LINENO)" >&2' EXIT
+    # Never this process or anything above it: the calling shell's own command line can
+    # mention a test runner (a PR body that says "pytest passed") without being one.
+    mine_pids=" $$ "; p=$$
+    while p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ') && [ -n "$p" ] && [ "$p" -gt 1 ]; do mine_pids="$mine_pids$p "; done
+    for pid in $(pgrep -f "$TEST_PROCESS_RE" 2>/dev/null || true); do
+      case "$mine_pids" in *" $pid "*) continue;; esac
+      # `|| true` in both reads: a pytest that exits after pgrep must not fail the sweep under pipefail.
+      if [ "$have_lsof" = 1 ]; then
+        cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' || true)"
+      else
+        cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+      fi
+      [ -n "$cwd" ] && [ -d "$cwd" ] || continue
+      # `|| true`: a pytest elsewhere whose cwd is not a repo must not abort the sweep under set -e.
+      top="$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null || true)"
+      if [ "$top" = "$root_real" ]; then
+        kill "$pid" 2>/dev/null && { echo "killed test pid $pid ($cwd)"; killed=$((killed+1)); }
+      fi
+    done
+    echo "$killed test process(es) stopped in $ROOT"
+    exit 0;;
+  worktree)
+    name="${2:?worktree name, e.g. 2 or cloudish}"
+    worktree_name_ok "$name" || exit 1
+    # Inside the project, under the primary checkout, even when this runs from another worktree.
+    dir=$(worktree_path "$name" "$ROOT") || exit 1   # names an older sibling folder, if one is still there
+    [ -e "$dir" ] && { echo "$dir already exists"; exit 1; }
+    model="${3:-Sonnet 5}"   # label only; the model actually used is whatever the session runs
+    machine="$(machine_of "${AGENT_NAME:-}")"
+    [ -n "$machine" ] || { echo "cannot determine machine: set AGENT_NAME in .env.agent (format '$PROJECT <Machine> ...') before running worktree" >&2; exit 1; }
+    git -C "$ROOT" fetch -q origin
+    git -C "$ROOT" worktree add --detach "$dir" origin/main >/dev/null 2>&1
+    printf 'AGENT_NAME="%s %s Coder-%s %s"\n' "$(project_in "$AGENT_NAME")" "$machine" "$name" "$model" > "$dir/.env.agent"
+    git -C "$dir" config core.hooksPath .githooks
+    echo "worktree ready: $dir"
+    echo "identity: $(cat "$dir/.env.agent")"
+    echo "start the agent with: cd $dir && scripts/agent next"
+    exit 0;;
+  worktree-sweep) shift; worktree_sweep "$@"; exit $?;;
+  worktree-finished) shift; worktree_finished "$@"; exit $?;;
+  worktree-migrate) shift; worktree_migrate "$@"; exit $?;;
+  worktree-rm)
+    name="${2:?worktree name}"
+    worktree_name_ok "$name" || exit 1
+    dir=$(worktree_path "$name" "$ROOT") || exit 1
+    br=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    git -C "$ROOT" worktree remove "$dir" && echo "removed $dir"
+    [ -n "$br" ] && [ "$br" != "HEAD" ] && git -C "$ROOT" branch -d "$br" 2>/dev/null && echo "deleted merged branch $br"
+    exit 0;;
+esac
+: "${AGENT_NAME:?Set AGENT_NAME in .env.agent (copy .env.agent.example)}"
+[ "$(git config core.hooksPath 2>/dev/null)" = ".githooks" ] || git config core.hooksPath .githooks
+REPO="${AGENTIC_REPO:-$(git -C "$ROOT" remote get-url origin | sed -E 's#^[a-z]+://##; s#^git@##; s#^github\.com[:/]##; s#\.git$##')}"
+HANDOFF="$(cat "$ROOT/.github/HANDOFF_ISSUE" 2>/dev/null || echo "")"
+source "$ROOT/scripts/lib/gh-rest.sh"
+source "$ROOT/scripts/lib/guard-main.sh"
+run() { if [ "${DRY_RUN:-}" = 1 ]; then echo "+ $*"; else "$@"; fi; }
+# Create (or reuse) the claim branch without touching the shared .git/config.
+# --no-track stops git writing branch.<name>.remote/merge into the config every linked
+# worktree shares; `scripts/agent pr` sets the upstream on first push. A config.lock
+# collision is retried once. A leftover empty branch from a failed earlier claim (no
+# commits beyond origin/main, no upstream) is reused instead of refused.
+claim_branch() {
+  local b="$1" i err
+  err=$(mktemp)
+  trap 'rm -f "$err"' RETURN
+  if git show-ref --verify --quiet "refs/heads/$b"; then
+    if [ -z "$(git rev-list "origin/main..$b" 2>/dev/null)" ] \
+       && ! git config --get "branch.$b.remote" >/dev/null 2>&1; then
+      echo "Reusing existing empty branch $b."
+      run git switch -q "$b"
+      return
+    fi
+    echo "Branch $b already exists with commits or an upstream; not reusing it." >&2
+    return 1
+  fi
+  for i in 1 2; do
+    if run git switch --no-track -c "$b" origin/main 2>"$err"; then
+      rm -f "$err"; return 0
+    fi
+    if [ "$i" = 1 ] && grep -q 'config.lock' "$err"; then
+      sleep 1; git branch -D "$b" >/dev/null 2>&1 || true; continue
+    fi
+    cat "$err" >&2; rm -f "$err"; return 1
+  done
+}
+# The session line goes above the signature: readers take the name from the "— " line.
+sign() { local s; s=$(work_session_line); printf '%s\n\n%s— %s' "$1" "${s:+$s
+
+}" "$AGENT_NAME"; }
+
+# ---- own-PR awareness -------------------------------------------------------
+# Lists this agent's open PRs with a state. Output lines: STATE<TAB>NUMBER<TAB>BRANCH<TAB>TITLE
+mine_raw() {
+  # One REST list call for all open PRs; per-PR commits/comments calls only for the (few)
+  # PRs already labelled changes-requested, where we need to know whether there has been a
+  # push since the review comment. Everything else needs no extra call.
+  rest_get "pulls?state=open&per_page=100" \
+    | jq -r --arg me "$AGENT_NAME" '
+      .[] | select(((try (.body | capture("Agent: (?<a>[^\n]+)") | .a) catch "") == $me))
+      | [(.number|tostring), .head.ref, ([.labels[].name] | join(",")), .title] | join("\u001f")' \
+    | while IFS=$'\x1f' read -r n branch labels title; do
+        state=awaiting-review
+        fixer=$(lock_holder_from_labels fixing "$labels")
+        if [ -n "$fixer" ]; then state="fixing:$fixer"   # a fix round is in progress on that machine; not fix-needed
+        elif waits_for_owner "$labels"; then state=waiting-owner
+        elif [[ "$labels" == *changes-requested* ]]; then
+          last_commit=$(rest_get "pulls/$n/commits" -q '(.[-1].commit.committer.date // .[-1].commit.author.date) // ""')
+          last_changes=$(trusted_comments "$n" | jq -r '([.[] | select(.body | test("Review: changes requested"))] | last | .created_at) // ""')
+          if [ -n "$last_changes" ] && [[ "$last_commit" < "$last_changes" ]]; then state=fix-needed; else state=fixed-awaiting-review; fi
+        fi
+        printf '%s\x1f%s\x1f%s\x1f%s\n' "$state" "$n" "$branch" "$title"
+      done
+}
+mine() {
+  local any=0
+  while IFS=$'\x1f' read -r state n branch title; do
+    any=1; printf '%-22s #%-4s %-45s %s\n' "$state" "$n" "$branch" "$title"
+  done < <(mine_raw)
+  [ "$any" = 1 ] || echo "no open PRs for $AGENT_NAME"
+}
+fix_needed() { mine_raw | awk -F$'\x1f' '$1=="fix-needed"{print "#"$2}' | tr '\n' ' '; }
+
+# build_pr_body <issue-number> [body|@file|-] -> the full PR body text. With no second
+# argument, only "Fixes #" and "Agent:" are filled in and the template's placeholder
+# sections are left as-is (unchanged behaviour). With one, it is expanded via read_body
+# (same @file/-/text rules as `comment`) and replaces everything after "## What changed"
+# with the supplied content, so a coder always has one sanctioned path to a complete, real
+# PR body.
+#
+#: the previous version extracted the prefix with
+# `sed -n '1,/^## What changed$/p' | sed '$d'` (dropping the matched heading line) and then
+# joined prefix+content with a single "\n" via `$(...)`. Two compounding losses followed:
+# (1) `$(...)` strips ALL trailing newlines from its capture, so the template's blank line
+# between "Agent: ..." and "## What changed" vanished; (2) `sed '$d'` then discarded the
+# "## What changed" heading itself, and nothing re-added it, so a caller supplying content
+# without repeating that heading (as the template's own placeholder shape invites, and as
+# every real caller does) got a body silently missing the "## What changed" line and its
+# separating blank line entirely. Fixed by keeping the matched heading line in the prefix
+# and explicitly re-inserting the blank-line separator before the content, rather than
+# relying on a bare `$(...)` newline for it. Also now fails loudly (instead of silently
+# emitting the whole template as "prefix") if the heading is ever missing from the
+# template, so a future template edit that drops or renames the heading cannot slip through
+# unnoticed.
+#
+#: an optional third argument is the issue keyword, "Fixes" (default) or "Refs". Refs
+# is how a partial delivery links its issue without GitHub closing it on merge; pr-shape
+# and scripts/review both accept it.
+build_pr_body() {
+  local n="$1" content_arg="${2:-}" keyword="${3:-Fixes}" header prefix content
+  local session; session=$(work_session_line)
+  header=$(sed -e "s/^Fixes #\$/$keyword #$n/" -e "s|^Agent: .*|Agent: $AGENT_NAME|" "$ROOT/.github/PULL_REQUEST_TEMPLATE.md" \
+    | awk -v s="$session" '{ print } /^Agent: / && s != "" { print s }')
+  if [ -n "$content_arg" ]; then
+    content=$(read_body "$content_arg") || return 1
+    #: if the caller's content already repeats the "## What changed" heading (the
+    # majority real shape, since it's what the template itself shows them), drop that
+    # leading heading line before joining so it isn't emitted twice. Blank lines ahead of
+    # it are ignored when checking, but only the heading line itself is stripped.
+    local trimmed first_line
+    trimmed=$(printf '%s\n' "$content" | sed '/./,$!d')
+    first_line=$(printf '%s\n' "$trimmed" | sed -n '1p')
+    if [ "$first_line" = "## What changed" ]; then
+      content=$(printf '%s\n' "$trimmed" | sed '1d')
+    fi
+    prefix=$(printf '%s\n' "$header" | sed -n '1,/^## What changed$/p')
+    if ! printf '%s\n' "$prefix" | grep -x '## What changed' >/dev/null; then
+      echo "PR template is missing a '## What changed' heading; cannot build a PR body with content" >&2
+      return 1
+    fi
+    printf '%s\n\n%s' "$prefix" "$content"
+  else
+    # A project that asks for a help page gets the line to fill in, just above Handoff.
+    if [ "$REQUIRE_SUPPORT_ARTICLE" = yes ] && ! grep -q '^Support article:' <<< "$header"; then
+      header=$(printf '%s\n' "$header" | awk -v d="$SUPPORT_ARTICLE_DIR" '/^Handoff:/ && !done { print "Support article: <!-- a page under " d ", or: none: <why, in at least three words> -->\n"; done=1 } { print }')
+    fi
+    printf '%s' "$header"
+  fi
+}
+# validate_pr_body <body> -> prints every problem and returns 1 if the body would fail
+# .github/workflows/pr-shape.yml (Agent, Fixes/Refs with a keyword per issue, Handoff,
+# Support article). One function shared by `pr` and `pr-body`; keep in step with
+# pr-shape.yml.
+validate_pr_body() {
+  local body="$1" rc=0 line bad good
+  printf '%s\n' "$body" | grep -E "^Agent: *$PROJECT_RE " >/dev/null || { echo "PR body has no 'Agent: ${PROJECT_NAMES// / or } <Machine> <Role> <Model>' line (pr-shape requires it)."; rc=1; }
+  if ! printf '%s\n' "$body" | grep -E '^(Fixes|Closes|Resolves|Refs) #[0-9]+' >/dev/null; then
+    echo "PR body has no 'Fixes #N' (or 'Refs #N') line (pr-shape requires it)."; rc=1
+  else
+    line=$(printf '%s\n' "$body" | grep -E '^(Fixes|Closes|Resolves|Refs) ' | awk 'NR==1')
+    bad=$(printf '%s\n' "$line" | grep -oE '(^|[^a-zA-Z])#[0-9]+' | wc -l)
+    good=$(printf '%s\n' "$line" | grep -oE '(Fixes|Closes|Resolves|Refs) #[0-9]+' | wc -l)
+    [ "$bad" -eq "$good" ] || { echo "PR body must repeat the keyword per issue: 'Fixes #12, Fixes #13' (pr-shape requires it)."; rc=1; }
+  fi
+  printf '%s\n' "$body" | grep -E '^Handoff: *[^<[:space:]]' >/dev/null || { echo "PR body has no filled 'Handoff:' line (pr-shape requires it)."; rc=1; }
+  if [ "$REQUIRE_SUPPORT_ARTICLE" = yes ]; then
+    local dir="${SUPPORT_ARTICLE_DIR%/}/" dir_re
+    dir_re=$(printf '%s' "$dir" | sed 's/[][\.*^$+?(){}|]/\\&/g')
+    printf '%s\n' "$body" | grep -E "^Support article: *($dir_re[^[:space:]<]+|none: +[^[:space:]<]+ +[^[:space:]<]+ +[^[:space:]<]+)" >/dev/null || {
+      echo "PR body has no filled 'Support article:' line (this project requires it). Add one, on its own line:"
+      echo "  Support article: ${dir}<page>          the help page this PR adds or updates"
+      echo "  Support article: none: <reason>   why no page is needed, in at least three words"
+      rc=1
+    }
+  fi
+  return $rc
+}
+# Never stops the caller: finding a direct push is not a reason to refuse work.
+watch_main() { [ "${GUARD_MAIN:-no}" != yes ] || guard_main --quiet || true; }
+gate() {
+  local f; f=$(fix_needed)
+  if [ -n "$f" ]; then
+    echo "STOP: you have PR(s) with changes requested: $f"
+    echo "Fix those first: scripts/agent resume <N>, address the list on the PR, push, then comment what you addressed."
+    echo "(Run 'scripts/agent mine' to see all your PRs.)"
+    return 1
+  fi
+}
+
+case "${1:-}" in
+  _pr_body) shift; kw=Fixes; [ "${1:-}" = --part-of ] && { kw=Refs; shift; }; build_pr_body "${1:-}" "${2:-}" "$kw";;   # test hook: _pr_body [--part-of] <N> [body]
+  mine)
+    mine
+    ;;
+  show)
+    n="${2:?issue or PR number}"; last=0
+    if [ $# -gt 2 ]; then
+      [ "${3:-}" = --last ] && [ $# -eq 4 ] || { echo "usage: scripts/agent show <N> [--last K]" >&2; exit 2; }
+      last="$4"
+    fi
+    trust_show "$n" "$last";;
+  guard-main) guard_main;;
+  handoff-read)
+    [ -n "$HANDOFF" ] || { echo "no .github/HANDOFF_ISSUE; run bootstrap"; exit 1; }
+    trust_show "$HANDOFF" "${2:-3}";;
+  resume)
+    warn_stale_tooling "$ROOT"
+    n="${2:?PR number}"; hands_off=0
+    case "${3:-}" in "") ;; --hands-off) hands_off=1;; *) echo "unknown option $3 (--hands-off)"; exit 1;; esac
+    refuse_shared_checkout || exit 1
+    # Before the lock and before anything changes: has this PR been sent back too often?
+    rounds=$(trusted_comments "$n" | pr_rounds "$n") \
+      || { echo "REFUSED: could not read the comments on PR #$n, so how often it was sent back is not known. Nothing was changed; try again."; exit 1; }
+    if ! round_free "$rounds"; then
+      if [ "$hands_off" = 1 ] && [ "$rounds" = "$FIX_ROUND_LIMIT nothing" ]; then
+        echo "PR #$n was sent back $FIX_ROUND_LIMIT times: this is the one extra round of a hands-off run."
+      else
+        echo "REFUSED: PR #$n was sent back ${rounds%% *} times (the limit is $FIX_ROUND_LIMIT), and the owner has not decided since. Nothing was changed."
+        [ "${rounds#* }" != edited ] || echo "Their last decision does not count: its comment was edited after it was recorded, with text below the marker. It must be recorded again."
+        echo "Ask the owner, record the answer with: scripts/review decide $n decided \"<answer>\", then resume. An answer they typed on the PR themselves counts once it is recorded that way. If they cannot answer now, label it needs-owner and leave it."
+        exit 1
+      fi
+    fi
+    # One read for both the branch and whether auto-merge is on (used after the lock).
+    pr_info=$(rest_get "pulls/$n" -q '[.head.ref, ((.auto_merge != null)|tostring)] | @tsv')
+    branch="${pr_info%%$'\t'*}"; auto_merge_on="${pr_info##*$'\t'}"
+    run git fetch -q origin "$branch"
+    #: the branch may already be checked out -- in *this very worktree* (the caller's
+    # own worktree root, not necessarily $ROOT, which is where scripts/agent itself lives and
+    # can be a shared copy invoked from a different worktree, and not necessarily the caller's
+    # cwd, which can be a subdirectory of that worktree), the normal case when a coder that
+    # just opened the PR continues straight into a fix round. Only refuse when some *other*
+    # worktree holds it (the guard this is actually for); compare real worktree-root
+    # paths (not just the porcelain string, and not raw cwd) so a symlinked path or a cwd
+    # nested inside the worktree still matches.
+    wt_path=$(git worktree list --porcelain | awk -v b="refs/heads/$branch" '
+      /^worktree /{path=$0; sub(/^worktree /, "", path)}
+      $0=="branch " b && !found {print path; found=1}
+    ')   # reads the whole list, never `exit`s early: an early exit SIGPIPEs git under pipefail
+    if [ -n "$wt_path" ]; then
+      wt_real=$(cd "$wt_path" 2>/dev/null && pwd -P)
+      my_real=$(cd "$(git rev-parse --show-toplevel)" 2>/dev/null && pwd -P)
+      if [ "$wt_real" != "$my_real" ]; then
+        # A finished coder whose `handoff` never released its checkout (e.g. the comment
+        # failed before the release step) must not block the fix round. Release the
+        # holder only when provably safe (clean, no non-cache ignored files, fully pushed);
+        # otherwise keep the refusal.
+        # Under .claude/worktrees/, or a folder beside the repo that an older version made.
+        # Clean and pushed does not mean finished: a coder that has just started a fix round
+        # looks the same. So check first, then take the lock, and only then remove it.
+        holder_ok=0; old_prefix=$(worktree_old_prefix)
+        case "$wt_real" in */.claude/worktrees/*|*/"$old_prefix"-*) holder_ok=1;; esac
+        why=""
+        if [ "$holder_ok" != 1 ]; then why="path is not under a managed worktree root"
+        elif ! wt_pushed_clean "$wt_path"; then why="dirty, unpushed, or holding non-cache ignored files"
+        else
+          lock_take "$n" fixing || exit 1
+          # Its coder may have written something while the lock was being taken.
+          if ! wt_pushed_clean "$wt_path"; then why="dirty, unpushed, or holding non-cache ignored files"
+          elif ! git worktree remove "$wt_path" >/dev/null 2>&1; then why="git worktree remove failed"
+          fi
+          [ -z "$why" ] || lock_release "$n" fixing || true
+        fi
+        if [ -z "$why" ]; then
+          echo "released stale worktree $wt_path (clean and pushed; its coder had not released it)"
+        else
+          echo "branch $branch is checked out in another worktree (not releasing: $why):"; git worktree list | grep "\[$branch\]"; exit 1
+        fi
+      fi
+    fi
+    # Local checks first so a failure never leaves a lock behind; then the lock, so a coder
+    # on another machine that is already fixing this PR is not duplicated. A refusal
+    # here means: return BLOCKED, do not fix. (Taking it again after the release above is fine.)
+    lock_take "$n" fixing || exit 1
+    # A PR with auto-merge on was decided `merge` and waits only for its checks: a
+    # fix-round push would then merge unreviewed. Switch auto-merge off before touching the
+    # branch; if that fails, drop the lock and stop rather than fix a PR that can merge itself.
+    stuck_reason=""
+    if [ "$auto_merge_on" = true ]; then
+      # Read why it cannot merge before switching branch: after that, scripts/review is the
+      # PR branch's own copy, which may predate `stuck`. No answer is not a reason to stop.
+      stuck_reason=$(AGENTIC_REPO="$REPO" AGENT_NAME="$AGENT_NAME" "$ROOT/scripts/review" stuck "$n" 2>/dev/null) || stuck_reason=""
+      echo "PR #$n has auto-merge enabled; disabling it so this fix round cannot merge unreviewed."
+      if ! run gh pr merge "$n" --repo "$REPO" --disable-auto; then
+        echo "REFUSED: could not disable auto-merge on PR #$n; not starting a fix round. Disable it by hand, then resume." >&2
+        lock_release "$n" fixing || true
+        exit 1
+      fi
+    fi
+    run git switch -q "$branch" 2>/dev/null || run git switch -q -c "$branch" "origin/$branch"
+    run git pull -q --ff-only origin "$branch" || true
+    if [ -n "$stuck_reason" ]; then
+      echo "PR #$n was approved but cannot merge: $stuck_reason"
+      echo "Fix that. Any change list below is from before the approval."
+    fi
+    echo "on $branch for PR #$n. Changes requested:"
+    trusted_comments "$n" | jq -r '[.[] | select(.body | test("Review: changes requested"))] | last | .body // "(none)"'
+    ;;
+  next)
+    # --milestone "<title or #number>" keeps only that milestone's issues, so `/work
+    # milestone=M21` does not mix in other milestones. It matches the full title, the title's
+    # first word ("M21" for "M21 Website trial: ..."), or the milestone number written
+    # explicitly as "#24". A bare number ("21") is refused: milestone numbers run ahead of
+    # the M-labels (M18 is), so "21" meant as "M21" would silently pick the wrong one.
+    # The value is resolved against the milestones endpoint first (one extra REST read, only
+    # with the flag), so ambiguity does not depend on which issues happen to be claimable:
+    # more than one matching milestone (two titles start "M14") is refused with the matches,
+    # none is refused as a likely typo, and exactly one filters the issues by its number.
+    # With no flag the select is `true` and there is no extra read, so the output and the
+    # milestone-then-wave ordering are exactly as before.
+    # An issue that waits for an open one (deps_open, scripts/lib/claims.sh) is not listed, and why is said
+    # on stderr. That can cost a GitHub call per issue, so it stops once --limit are found, or once it has
+    # read the comments of six times as many. While it has found none it reads on, to forty times as many:
+    # an empty list ends a /work run, so it must not hide a free issue behind held ones.
+    # An issue with sub-issues is an epic: its parts are the work, so it is never offered itself. --epic N, or
+    # owner/repo#N, keeps only the parts of that one, however deep (epic_parts, scripts/lib/claims.sh).
+    ms="" ms_filter="true" limit=5 epic=""
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --milestone|--milestone=*)
+          if [ "$1" = --milestone ]; then ms="${2:-}"; shift; [ $# -gt 0 ] && shift; else ms="${1#--milestone=}"; shift; fi
+          [ -n "$ms" ] || { echo "next --milestone needs a milestone title or #number" >&2; exit 1; };;
+        --epic|--epic=*)
+          if [ "$1" = --epic ]; then epic="${2:-}"; shift; [ $# -gt 0 ] && shift; else epic="${1#--epic=}"; shift; fi
+          epic=$(epic_key "$epic") || exit 1;;
+        --limit) limit="${2:-}"; shift; [ $# -gt 0 ] && shift;;
+        *) echo "unknown option $1 (next accepts --milestone \"<title or #number>\", --epic N and --limit N)" >&2; exit 1;;
+      esac
+      [[ "$limit" =~ ^[1-9][0-9]*$ ]] || { echo "next --limit needs a whole number above 0" >&2; exit 1; }
+    done
+    if [ -n "$ms" ]; then
+      # gh api -q takes no --arg, so embed the value as a JSON string literal (jq-encoded,
+      # so quotes or backslashes in a title cannot break or inject into the filter).
+      case "$ms" in
+        *[!0-9]*) ;;
+        *) echo "next --milestone $ms: a bare number is refused because milestone numbers differ from the M-labels (M18 is #21). Use #$ms for milestone number $ms, or M$ms for the M-label." >&2; exit 1;;
+      esac
+      msj=$(jq -n --arg m "$ms" '$m')
+    fi
+    watch_main
+    gate || exit 1
+    if [ -n "$ms" ]; then
+      matched=$(rest_get "milestones?state=all&per_page=100" --paginate \
+        -q '.[] | select((.title == '"$msj"') or (("#" + (.number|tostring)) == '"$msj"') or ((.title | split(" ")[0]) == '"$msj"')) | [(.number|tostring), ("#" + (.number|tostring) + " " + .title + " (" + .state + ")")] | @tsv') || exit 1
+      if [ -z "$matched" ]; then
+        echo "next --milestone $ms matches no milestone; give a full title, its first word (M21) or #number" >&2
+        exit 1
+      fi
+      if [ "$(printf '%s\n' "$matched" | wc -l | tr -d ' ')" -gt 1 ]; then
+        echo "next --milestone $ms matches more than one milestone; give the full title or #number:" >&2
+        printf '%s\n' "$matched" | cut -f2- | sed 's/^/  /' >&2
+        exit 1
+      fi
+      ms_filter="(.milestone != null) and (.milestone.number == $(printf '%s' "$matched" | cut -f1))"
+    fi
+    # Every open issue and PR in one read, not only the agent-ready ones: the rest are what they may wait for.
+    # One JSON object per line; only a candidate carries its text.
+    items=$(rest_get "issues?state=open&per_page=100" --paginate \
+      -q '.[] | '"$EPIC_FIELDS"' + if (.pull_request == null) and any(.labels[]; .name == "agent-ready")
+            and (any(.labels[]; .name | test("^(claimed|'"$CLAIM_HOLD"')$")) | not) and ('"$ms_filter"')
+          then {number, title, body, comments, stone: (.milestone.title // "zz"),
+                wave: ([.labels[].name | select(startswith("wave:"))][0] // "wave:9")}
+          else {number} end | tojson') || exit 1
+    jq -r 'select(.total > 0 and .left == 0) | "Finished: #\(.number): all \(.total) of its parts are closed. The owner can close it, or start what is left with /work issue=\(.number)"' <<< "$items" >&2 || exit 1
+    jq -r 'select(.wave and .left > 0) | "Held back: #\(.number) has parts (\(.left) open), and they are the work"' <<< "$items" >&2 || exit 1
+    items=$(jq -c 'if .total > 0 then del(.wave) else . end' <<< "$items") || exit 1
+    if [ -n "$epic" ]; then items=$(epic_parts "$epic" "$items") || exit 1; fi
+    rows=$(jq -r 'select(.wave) | [.stone, .wave, (.number|tostring), .title] | @tsv' <<< "$items" | sort) || exit 1
+    [ -n "$rows" ] || exit 0
+    open_numbers=$(jq -r .number <<< "$items" | tr '\n' ' ') || exit 1
+    found=0 left=0 waits=""
+    while IFS=$'\t' read -r stone wave n title; do
+      if [ "$found" -ge "$limit" ] || [ "$deps_reads" -ge $((limit*(found ? 6 : 40))) ]; then left=$((left+1)); continue; fi
+      item=$(jq -c --argjson n "$n" 'select(.number == $n)' <<< "$items")
+      # A part that names its own epic as a dependency must not wait for it: the epic waits for the part.
+      over=$(epic_above "$n" "$items") || exit 1
+      others=" $open_numbers"; for d in $over; do others="${others// $d / }"; done
+      if ! deps_open "$n" "$item" "$others"; then echo "Held back: #$n: $deps_said" >&2; continue; fi
+      if [ -n "$deps_said" ]; then echo "Held back: #$n waits for $deps_said" >&2; waits="$waits#$n $deps_said"$'\n'; continue; fi
+      printf '#%-4s %-6s %-8s %s\n' "$n" "$stone" "$wave" "$title"; found=$((found+1))
+    done <<< "$rows"
+    printf '%s' "$waits" | awk '{ for (i = 2; i <= NF; i++) { if (($i " " $1) in w) print "Waiting for each other: " $i " and " $1 ". Neither can start until the Dependencies of one are corrected."; w[$1 " " $i] = 1 } }' >&2
+    [ "$left" = 0 ] || echo "$left more not checked$([ "$found" -gt 0 ] || echo ", so there may still be a free one"). To go further: next --limit $((limit*2))" >&2
+    ;;
+  claim)
+    n="${2:?issue number}"; again=0
+    case "${3:-}" in "") ;; --again) again=1;; *) echo "unknown option $3 (--again)"; exit 1;; esac
+    refuse_shared_checkout || exit 1
+    watch_main
+    gate || exit 1
+    # Before the labels are read: see "two machines claiming one issue" in scripts/lib/claims.sh.
+    seen=$(claim_seen "$n") || exit 1
+    [[ "$seen" =~ ^[0-9]+$ ]] || { echo "could not read the comments on #$n; not claiming" >&2; exit 1; }
+    if rest_get "issues/$n" -q '.labels[].name' | grep -x claimed >/dev/null; then
+      if [ "$again" = 1 ]; then
+        why=$(claim_is_ours "$n") || { echo "REFUSED: cannot claim #$n again: $why."; exit 1; }
+      else
+        echo "Issue #$n is already claimed:"; trusted_comments "$n" | jq -r '.[].body' | grep -B1 -A3 "claim" | tail -8; exit 1
+      fi
+    fi
+    title=$(rest_get "issues/$n" -q '((.sub_issues_summary // {}) | (.total // 0) - (.completed // 0) | tostring) + " " + .title') || exit 1
+    [ "${title%% *}" = 0 ] || { echo "REFUSED: #$n has ${title%% *} open parts, and they are the work. Pick one with: scripts/agent next --epic $n"; exit 1; }
+    title="${title#* }"
+    slug=$(echo "$title" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-|-$//g' | cut -c1-40)
+    # Do the local, easily-failing work (fetch/branch-create) before anything visible on
+    # GitHub, so a failure here never leaves the issue claimed with no branch to show for it.
+    run git fetch origin
+    # An abandoned attempt keeps its branch, so take the next free name and say where the old work is.
+    branch="feat/$n-$slug" k=1
+    while git show-ref --verify --quiet "refs/remotes/origin/$branch"; do k=$((k+1)); branch="feat/$n-$slug-$k"; done
+    [ "$k" = 1 ] || echo "An earlier attempt at #$n is on origin/feat/$n-$slug. Read the release comment on the issue before reusing any of it."
+    # The coder that failed may have left work that was never pushed, so its branch is not reused either.
+    if [ "$again" = 1 ]; then
+      while git show-ref --verify --quiet "refs/heads/$branch" || git show-ref --verify --quiet "refs/remotes/origin/$branch"; do
+        echo "An earlier attempt at #$n is on $branch here: $(git rev-list --count "origin/main..$branch" 2>/dev/null || echo 0) commits.$(git worktree list --porcelain | awk -v b="branch refs/heads/$branch" '/^worktree /{w = substr($0, 10)} $0 == b {print " Its worktree is " w "; it may hold uncommitted work. Read it, change nothing there."}')"
+        k=$((k+1)); branch="feat/$n-$slug-$k"
+      done
+    fi
+    claim_branch "$branch" || exit 1
+    rest_add_label "$n" claimed
+    mine=$(rest_comment_id "$n" "$(sign "Claiming this. Branch: $branch")") || exit 1
+    if [ "${DRY_RUN:-}" = 1 ]; then printf '%s\n' "$mine"; echo "Claimed #$n on branch $branch"; exit 0; fi
+    # Another machine may have claimed it in the same few seconds. The earliest claim comment
+    # holds the issue; the other backs off and leaves the label, which is now the winner's.
+    winner=""
+    if [[ "$mine" =~ ^[0-9]+$ ]]; then winner=$(claim_winner "$n" "$seen") || winner=""; fi
+    if [ -z "$winner" ]; then
+      echo "WARNING: could not confirm that no other machine claimed #$n at the same moment; carrying on." >&2
+    elif [ "${winner%%$'\t'*}" != "$mine" ]; then
+      rest_delete_comment "$mine" || echo "note: could not delete this claim comment on #$n; delete it by hand" >&2
+      git switch -q --detach origin/main 2>/dev/null && git branch -q -D "$branch" 2>/dev/null || true
+      echo "TAKEN: issue #$n was claimed by ${winner#*$'\t'} a moment before you; backing off. Pick another with: scripts/agent next"
+      exit 1
+    fi
+    echo "Claimed #$n on branch $branch"
+    ;;
+  pr)
+    warn_stale_tooling "$ROOT"
+    shift
+    # --part-of / --fixes may come before or after the body argument. keyword_set
+    # records an explicit choice, so the update path below only preserves an existing PR's
+    # Refs line when the caller did not ask for either.
+    keyword=Fixes keyword_set=0 body_arg=""
+    for a in "$@"; do
+      case "$a" in
+        --part-of) keyword=Refs keyword_set=1;;
+        --fixes) keyword=Fixes keyword_set=1;;
+        --*) echo "unknown option $a (pr accepts --part-of or --fixes)"; exit 1;;
+        *) [ -z "$body_arg" ] || { echo "pr takes at most one body argument"; exit 1; }; body_arg="$a";;
+      esac
+    done
+    require_body_in_worktree "$body_arg" || exit 1
+    branch=$(git rev-parse --abbrev-ref HEAD)
+    # `|| true` on both extractions: under `set -e`, grep finding nothing (rc 1) would
+    # otherwise be fatal here whenever the branch predates the type/NNN-slug convention
+    # (e.g. feat/ci-self-hosted-runners), silently exiting `pr` with no output.
+    n=$(echo "$branch" | grep -oE '/[0-9]+-' | tr -d '/-') || true
+    if [ -z "$n" ]; then
+      # Fall back to the issue number already recorded on the branch's open PR body
+      # (`Fixes #N`, or `Refs #N` for a partial), if one exists -- this is how a
+      # pre-convention branch can still use `scripts/agent pr <body>`, the only sanctioned
+      # way to set real PR body content.
+      found=$(rest_find_open_pr "$branch") || true
+      if [ -n "$found" ]; then
+        pr_n=$(echo "$found" | cut -f1)
+        kw_line=$(rest_get "pulls/$pr_n" -q .body | grep -oE '^(Fixes|Refs) #[0-9]+' | awk 'NR==1') || true
+        n=$(echo "$kw_line" | grep -oE '[0-9]+') || true
+        [ "$keyword_set" = 0 ] && [ "${kw_line%% *}" = Refs ] && keyword=Refs
+      fi
+    fi
+    [ -n "$n" ] || { echo "branch name must be type/NNN-slug (or an open PR with a 'Fixes #N' body already exists for it)"; exit 1; }
+    # Build (and validate) the body before pushing: a bad @file argument or missing
+    # Handoff: line should fail here, not leave a pushed-but-mislabeled PR behind.
+    body=$(build_pr_body "$n" "$body_arg" "$keyword") || exit 1
+    # Only enforced when a body argument was actually supplied: with none, the template's
+    # placeholders are left as-is (unchanged behaviour, see build_pr_body).
+    if [ -n "$body_arg" ] && ! validate_pr_body "$body"; then
+      echo "Fix the body argument and retry."
+      exit 1
+    fi
+    run git push -u origin "$branch"
+    # Title: gh's old --fill took it from the commit(s) ahead of main; conventional-commit
+    # hooks guarantee the first such commit's subject is already a conventional-commit title.
+    # Fetch main first: scripts/agent pr only pushes the feature branch, so a stale local
+    # origin/main would otherwise pull commits already on main into the range and `tail -1`
+    # would pick one of those as the title.
+    run git fetch -q origin main
+    title=$(git log --format=%s "origin/main..$branch" | tail -1)
+    [ -n "$title" ] || title="feat: #$n"
+    # Captured into a variable (not `read ... < <(...)` directly) and checked for content
+    # rather than relying on the command's own exit status: `rest_create_pr`/`rest_find_open_pr`
+    # print with a trailing-newline-free `printf '%s'`, which makes bash's `read` return
+    # non-zero ("end-of-file encountered") even when it successfully parsed both fields --
+    # under `set -e` that would abort the script right here on every *successful* create too.
+    # A `<<<` here-string (bash always appends a newline to it) does not have this problem,
+    # so it is used below once we already know there is real content to split.
+    # rest_create_pr's DRY_RUN/diagnostic trace goes to stderr, kept out of $create_out so
+    # its NUMBER<TAB>URL parse below cannot be polluted. Held back into a temp file rather
+    # than discarded: on the recovery path below, a genuine "already exists" 422 is expected
+    # and stays quiet, but on any other failure (no open PR found) it must reach the caller --
+    # that is the invariant tests/scripts/test_review.sh's two `rest_create_pr`... assertions
+    # (and the new create-failure assertion) encode.
+    create_err=$(mktemp)
+    create_out=$(rest_create_pr "$title" "$branch" main "$body" 2>"$create_err") || true
+    if [ -n "$create_out" ]; then
+      cat "$create_err" >&2; rm -f "$create_err"
+      read -r pr_number pr_url <<<"$create_out"
+      echo "opened PR #$pr_number: $pr_url"
+    else
+      # Most likely cause: a PR for this branch already exists (e.g. an earlier `pr` call
+      # with no body argument left the template's placeholder body in place) -- recover by
+      # updating that PR's body instead of failing outright, rather than requiring a raw
+      # `gh pr edit`/`gh api -f body=...` call to fix it by hand.
+      found=$(rest_find_open_pr "$branch") || true
+      if [ -z "$found" ]; then
+        cat "$create_err" >&2; rm -f "$create_err"
+        echo "could not create or find an open PR for $branch"; exit 1
+      fi
+      rm -f "$create_err"   # expected 422 on the recover path: stay quiet
+      read -r pr_number pr_url <<<"$found"
+      #: a fix round re-running `pr <body>` without a flag must not silently flip a
+      # partial-delivery PR's `Refs #N` back to `Fixes #N` (merging would then close the issue).
+      if [ "$keyword_set" = 0 ] && [ "$keyword" = Fixes ] \
+         && rest_get "pulls/$pr_number" -q .body | grep -E "^Refs #$n([^0-9]|\$)" >/dev/null; then
+        body=$(build_pr_body "$n" "$body_arg" Refs) || exit 1
+        echo "keeping 'Refs #$n' from the existing PR body (pass --fixes to close the issue on merge)"
+      fi
+      rest_update_pr_body "$pr_number" "$body"
+      echo "updated PR #$pr_number: $pr_url"
+    fi
+    ;;
+  check-body)
+    body=$(read_body "${2:?body (text|@file|-)}") || exit 1
+    validate_pr_body "$body"
+    ;;
+  pr-body)
+    warn_stale_tooling "$ROOT"
+    pn="${2:?PR number}"
+    [[ "$pn" =~ ^[0-9]+$ ]] || { echo "pr-body: PR number must be numeric, got '$pn'"; exit 1; }
+    body=$(read_body "${3:?body (text|@file|-)}") || exit 1
+    # Same validation as `pr` (shared validate_pr_body), run before any REST write so a bad
+    # body never replaces a good one.
+    validate_pr_body "$body" || { echo "Fix the body and retry."; exit 1; }
+    rest_update_pr_body "$pn" "$body"
+    echo "updated body of PR #$pn"
+    ;;
+  handoff)
+    msg="${2:?message}"
+    [ -n "$HANDOFF" ] || { echo "no .github/HANDOFF_ISSUE; run bootstrap"; exit 1; }
+    msg=$(read_body "$msg") || exit 1
+    # GitHub refuses comments on an issue with 2,500 of them (HTTP 403 "Commenting is
+    # disabled..."). Issue #1 hit that cap and every handoff was lost without anyone noticing
+    #, so check the count first: refuse at the cap (gh_retry would otherwise treat the
+    # 403 as a rate limit and wait), warn within 100 of it so the rollover is planned.
+    HANDOFF_CAP="${HANDOFF_CAP:-2500}"
+    count=$(rest_get "issues/$HANDOFF" -q .comments 2>/dev/null) || count=""
+    if [[ "$count" =~ ^[0-9]+$ ]]; then
+      if [ "$count" -ge "$HANDOFF_CAP" ]; then
+        echo "ERROR: handoff issue #$HANDOFF has $count comments, GitHub's cap is $HANDOFF_CAP; nothing posted." >&2
+        echo "Roll the handoff issue over (docs/agents/playbook.md) and label needs-owner." >&2
+        exit 1
+      elif [ "$count" -ge $((HANDOFF_CAP - 100)) ]; then
+        echo "WARNING: handoff issue #$HANDOFF has $count of $HANDOFF_CAP comments; roll it over soon (docs/agents/playbook.md)." >&2
+      fi
+    fi
+    url=$(rest_comment_url "$HANDOFF" "$(sign "$(date -u +'%Y-%m-%d %H:%M UTC') — $msg")") && rc=0 || rc=$?   # set -e: keep going to the loud error
+    if [ "${DRY_RUN:-}" = 1 ]; then
+      printf '%s\n' "$url"
+    elif [ $rc -ne 0 ] || ! [[ "$url" =~ ^https:// ]]; then
+      echo "ERROR: handoff to issue #$HANDOFF was not posted (exit $rc, no comment URL returned)." >&2
+      exit 1
+    else
+      echo "handoff posted: $url"
+    fi
+    [ "${DRY_RUN:-}" = 1 ] || worktree_release_current   # last step: free the branch
+    ;;
+  issue)
+    title="${2:?title}"; body=$(read_body "${3:?body, @file or -}") || exit 1; shift 3
+    kind=""; area=""; size=""; extra=(); queue=(agent-ready wave:1)
+    while [ $# -gt 0 ]; do case "$1" in
+      --kind) kind="$2"; shift 2;; --area) area="$2"; shift 2;; --size) size="$2"; shift 2;;
+      --needs-spec) queue=(needs-spec); shift;;
+      --label) extra+=("$2"); shift 2;; *) echo "unknown option $1"; exit 1;; esac; done
+    [ "$kind" = bug ] || [ "$kind" = improvement ] || { echo "--kind must be bug or improvement"; exit 1; }
+    if [ -n "$area" ] && [ -n "$AREAS" ]; then
+      case " $AREAS " in *" $area "*) ;; *) echo "--area must be one of: $AREAS"; exit 1;; esac
+    fi
+    if [ -n "$size" ]; then
+      case "$size" in
+        S|M|L) ;;
+        *) echo "--size must be one of: S M L"; exit 1;;
+      esac
+    fi
+    labels=("$kind" "${queue[@]}"); [ -n "$area" ] && labels+=("area:$area"); [ -n "$size" ] && labels+=("size:$size")
+    [ ${#extra[@]} -gt 0 ] && labels+=("${extra[@]}")
+    args=(); for l in "${labels[@]}"; do args+=(-f "labels[]=$l"); done
+    if [ "${DRY_RUN:-}" = 1 ]; then echo "+ gh api POST repos/$REPO/issues title=$title labels=${labels[*]}" >&2; echo 0; exit 0; fi
+    num=$(gh_retry api --method POST "repos/$REPO/issues" -f "title=$title" -f "body=$(sign "$body")" "${args[@]}" -q .number) || exit 1
+    echo "$num"
+    ;;
+  session)
+    # `session new` starts an ID (what /work does first); `session` shows the current one.
+    if [ "${2:-}" = new ]; then work_session_new >/dev/null; fi
+    line=$(work_session_line)
+    [ -n "$line" ] || { echo "no session: this only works inside Claude Code"; exit 1; }
+    echo "$line"
+    [ -n "$(work_session_url)" ] || echo "Remote Control is off, so this session cannot be opened from the board. Run /remote-control to turn it on."
+    ;;
+  part) shift; part_of "$@";;
+  answer) shift; owner_answered "$@";;
+  decide-for-owner) shift; decide_for_owner "$@";;
+  intake)
+    shift
+    if [ "${1:-}" = list ] && [ $# -eq 1 ]; then intake_list; else intake_decide "$@"; fi
+    ;;
+  comment)
+    warn_stale_tooling "$ROOT"
+    n="${2:?issue or PR number}"; text=$(read_body "${3:?text, @file or -}") || exit 1
+    rest_comment "$n" "$(sign "$text")"
+    echo "commented on #$n ($(printf '%s' "$text" | wc -c | tr -d ' ') chars)"
+    # The fix-round comment is the coder's last step on the PR: drop this machine's fixing
+    # lock so the reviewer's queue shows the PR as ready again. No-op on issues or when the
+    # lock is held elsewhere (rest_remove_label tolerates an absent label). `|| true`:
+    # the comment is already posted by this point, so a same-machine session mismatch here
+    # is only a warning, not a reason to make `comment` look like it failed.
+    lock_release "$n" fixing || true
+    ;;
+  release)
+    n="${2:?PR number}"; lock_release "$n" fixing; echo "released fixing lock on PR #$n"
+    ;;
+  *) awk '/^set -euo/{exit} NR>1' "$0"; exit 1;;
+esac

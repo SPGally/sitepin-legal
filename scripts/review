@@ -1,0 +1,1708 @@
+#!/usr/bin/env bash
+# Review helper. Usage:
+#   scripts/review queue                 open non-draft PRs, oldest first, with a status mark
+#                                        (reviewing:<M> / fixing:<M> = a worker on machine M holds it: skip)
+#                                        (auto-merge = decided, GitHub merges it when checks pass: skip)
+#                                        (merge-stuck = decided, but a required check failed or it conflicts with
+#                                        main, so GitHub never will; needs a fix round. The line ends with why)
+#                                        (round N = how often it was sent back, by a reviewer or `gate`;
+#                                        after the third, `scripts/agent resume` waits for the owner's decision)
+#   scripts/review stuck <N>             why PR N cannot merge (exit 0), or exit 1 when nothing blocks it for good
+#                                        and exit 2 when that could not be read
+#   scripts/review who <N>               banner: which agent did the work, which issue, who claimed it
+#   scripts/review checkout <N>          take the reviewing:<Machine> lock, then worktree .claude/worktrees/review-<N>
+#                                        at the PR head (prints the banner); refuses if another machine holds it
+#                                        adopts the worktree `gate` left, and says whether the gate passed at its head
+#                                        and, for each routed lens and each lens file at that head: passed,
+#                                        changes with a count, or MISSING / NOT USABLE (do its checks yourself)
+#                                        names tests and checks the PR may weaken, for the reviewer to judge
+#   scripts/review gate <N>              take the lock, make the review worktree, run SETUP_CMD then CHECK_CMD
+#                                        there (from the primary checkout's settings, never the PR's), and end
+#                                        on one line: GATE: PASS | GATE: FAIL | GATE: NONE (nothing configured) | GATE: ENV.
+#                                        A failure is run again on origin/main, in a throwaway worktree. If main
+#                                        passes: FAIL sends the PR back with the log tail and cleans up (exit 1).
+#                                        If main fails too, or cannot be tested: ENV posts nothing and leaves the PR
+#                                        as it was (exit 2), because main, this machine or its network is probably
+#                                        broken. The line above says which, after the end of both logs.
+#                                        PASS and NONE keep the worktree and lock for `checkout`. Every other exit (a refusal:
+#                                        LOCKED or a reviewer's worktree exists; a failed git or GitHub call; an
+#                                        interrupt) is exit 2 with no GATE line, and leaves no worktree or lock of
+#                                        its own. A worktree an earlier gate left (PASS or NONE that no reviewer
+#                                        adopted, or a gate that was killed) is redone once its lock can be taken
+#   scripts/review route <N>             which reviewer model and lenses PR N gets, from the risk:* and surface:*
+#                                        labels of every issue it is for (each Fixes/Closes/Resolves/Refs in
+#                                        the body, and the NNN of a type/NNN-slug branch: the highest risk and
+#                                        every surface across them; a body and branch that disagree are named
+#                                        above the ROUTE line) and the primary checkout's REVIEW_MODEL_* and
+#                                        REVIEW_LENSES. Ends on one line:
+#                                        ROUTE: risk=<low|medium|high> reviewer=<model> lenses=<a,b|none>
+#                                        and names each lens's agent above it. No risk label = medium. No ROUTE
+#                                        line (exit 1 or 2) = a setting is wrong or GitHub could not be read.
+#                                        Records the lenses it named, for `checkout` to check their files against
+#   scripts/review lens-file <N> <lens>  the file a lens writes its findings to, for the head it reads (the gate's
+#                                        review worktree). Kept in git's common dir, never pushed. Takes no lock
+#                                        and changes no worktree; `checkout` lists those for the current head and
+#                                        `done` removes them
+#   scripts/review claim <N> | release <N>   take / drop the reviewing lock without a worktree
+#   scripts/review claims                stale claims: claimed issues with no open PR and no comment for
+#                                        CLAIM_STALE_DAYS (3), with any branch or worktree left behind
+#   scripts/review unclaim <issue> [--done|--keep] <reason|@file|->
+#                                        return it to the queue; --done closes it; --keep says it is active
+#   scripts/review stats [days]          reads only: over the PRs merged into main in the last <days> (30; at most
+#                                        365), how often each was sent back, gate failures, verdicts by reviewer
+#                                        model and which lenses change requests name. Counts only the verdicts in
+#                                        trusted comments. Makes at most STATS_MAX_CALLS (200) GitHub reads (a read
+#                                        GitHub refuses for its rate limit is tried again, and counts once), and
+#                                        says so when that cut the period short. Exit 2 = GitHub could not be read
+#   scripts/review done <N>              remove that worktree, the PR's lens files and release the lock
+#   scripts/review decide <N> merge|changes|ready|owner|decided <message|@file|->
+#       message is expanded via read_body: @path reads a file, - reads stdin (same rules as
+#       `scripts/agent comment`)
+#       merge   : refuses own PRs; refuses while Unit tests / Lint and typecheck is a product FAILURE; refuses protected paths unless the owner's recorded decision covers them as they are now
+#                 when the repo allows auto-merge and required checks are pending, enables
+#                 `gh pr merge --auto --merge --match-head-commit <sha>` instead and says so
+#                ; refuses while checks still run, where GitHub itself requires none
+#                ; a head that contains origin/main needs SETUP_CMD and CHECK_CMD to have passed at it: `gate`
+#                 recorded that, or they are run now
+#                ; a head that does not contain origin/main is first merged with it in a throwaway
+#                 worktree (never committed or pushed) and SETUP_CMD then CHECK_CMD run there: a conflict or a failure
+#                 refuses the merge, and says so when main fails the same way (MERGE_GATE=no, or an empty CHECK_CMD, skips this)
+#                ; a red head (any failed check run or status) or unreadable checks
+#                 take the failure path instead; otherwise merges now
+#       merge, changes and ready refuse when the head is not the commit this machine's review worktree is at, or
+#       when another machine is reviewing the PR or anyone is fixing it
+#       changes : posts list, labels changes-requested, mirrors to issue
+#       ready   : the review passed and nothing is left to choose; only the owner's OK is missing (a protected
+#                 path). Defers with needs-owner like `owner`, and lets the board offer Merge for this commit
+#       owner    : defer with needs-owner (only when the owner is not in the session)
+#       decided : record the owner's inline answer, clear needs-owner
+#       `decide` warns to stderr if this checkout's tooling scripts differ from origin/main
+#       -- a per-PR `.claude/worktrees/review-<N>` worktree runs whatever copy of this file
+#       the PR branch itself carries, which can predate a tooling fix merged to main since;
+#       prefer running `decide`/`done` via the primary checkout's script path.
+#       On success `decide` prints a line starting "OK: decide <kind> on PR #N done." naming
+#       the posted comment's URL and, for `merge`, the merge outcome -- the command has no
+#       silent-completion mode. Re-running `decide` for a PR whose head SHA already carries a
+#       matching verdict comment only makes sure of its labels and prints "Already decided ..." instead of
+#       posting a duplicate (`changes` and `decided` are posted again once anything newer has been
+#       decided on the PR, and `changes` also once a coder has commented, because that is a new round
+#       or a new answer); a failed merge attempt does not count as decided, so a retry after fixing the failure still goes through.
+#   scripts/review owner-merge <N> --head <full commit>
+#                                        the board's Merge button, run by the helper on the owner's machine, never by
+#                                        an agent. Merges only a PR whose last verdict is `ready` for exactly that
+#                                        commit: records the owner's decision, then goes through `decide merge`.
+#                                        Ends on one line: OWNER-MERGE: merged | waiting | refused: <why>
+# Env: AGENT_NAME (env wins over .env.agent). DRY_RUN=1 prints gh mutations instead of running them.
+# LOCK_STALE_HOURS (default 3) / LOCK_STEAL=1 control taking over another machine's lock (scripts/lib/lock.sh).
+# The GitHub Project board Status field is no longer updated from here: GitHub Projects v2
+# has no REST API, only GraphQL, which shares a separate, easily-exhausted rate-limit budget
+# from the REST budget these scripts otherwise use. Issue labels and PR
+# state remain the source of truth.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+[ -z "${AGENT_NAME:-}" ] && [ -f "$ROOT/.env.agent" ] && source "$ROOT/.env.agent"   # env var wins over the file
+: "${AGENT_NAME:?Set AGENT_NAME (env) or .env.agent}"
+source "$ROOT/scripts/lib/config.sh"
+REPO="${AGENTIC_REPO:-$(git -C "$ROOT" remote get-url origin | sed -E 's#^[a-z]+://##; s#^git@##; s#^github\.com[:/]##; s#\.git$##')}"
+HANDOFF="$(cat "$ROOT/.github/HANDOFF_ISSUE" 2>/dev/null || true)"
+handoff_note() { if [ -n "$HANDOFF" ]; then rest_comment "$HANDOFF" "$1"; else echo "note: no .github/HANDOFF_ISSUE, so no handoff entry; run bootstrap.py" >&2; fi; }
+REVIEWER_SIG_RE="— $PROJECT_RE( [A-Za-z0-9_-]+)? Reviewer"   # matches "— <Project> Reviewer Opus 5" and "— <Project> MacMini Reviewer Opus 5"; not an Orchestrator/Coder signature that merely mentions "Reviewer"
+US=$'\x1f'
+source "$ROOT/scripts/lib/gh-rest.sh"
+source "$ROOT/scripts/lib/lock.sh"
+source "$ROOT/scripts/lib/session.sh"
+source "$ROOT/scripts/lib/claims.sh"
+source "$ROOT/scripts/lib/trust.sh"
+source "$ROOT/scripts/lib/worktree-sweep.sh"
+run() { if [ "${DRY_RUN:-}" = 1 ]; then echo "+ $*"; else "$@"; fi; }
+# The session line goes above the signature: readers take the name from the "— " line.
+sign() { local s; s=$(work_session_line); printf '%s\n\n%s— %s' "$1" "${s:+$s
+
+}" "$AGENT_NAME"; }
+# issue_ref_of <PR> -> "Fixes 12" / "Refs 12" (first issue keyword in the body), or nothing.
+# Refs (`scripts/agent pr --part-of`) links a partial delivery that must not close the issue.
+issue_ref_of() { rest_get "pulls/$1" -q '.body' | { grep -oE '(Fixes|Closes|Resolves|Refs) #[0-9]+' || true; } | awk 'NR==1' | tr -d '#'; }
+agent_of() { rest_get "pulls/$1" -q '.body' | { grep -oE '^Agent: .*' || true; } | awk 'NR==1' | sed 's/^Agent: //'; }
+
+who() { # banner: which agent authored PR N, which issue it closes, who claimed that issue
+  local n="$1" title agent ref iss claimer=""
+  title=$(rest_get "pulls/$n" -q .title)
+  agent=$(agent_of "$n")
+  ref=$(issue_ref_of "$n"); iss="${ref#* }"
+  if [ -n "$iss" ]; then
+    claimer=$(trusted_comments "$iss" | jq -r '.[] | select(.body | test("^Claiming")) | .body' \
+      | { grep -oE '— .*' || true; } | tail -1 | sed 's/^— //')
+  fi
+  echo "=================================================================="
+  echo " PR #$n  $title"
+  echo " Work done by : ${agent:-unknown (no Agent: line in PR body)}"
+  if [ -z "$iss" ]; then echo " Closes issue : none"
+  elif [ "${ref%% *}" = Refs ]; then echo " Part of issue: #$iss (partial delivery; merge leaves it open)${claimer:+  (claimed by: $claimer)}"
+  else echo " Closes issue : #$iss${claimer:+  (claimed by: $claimer)}"; fi
+  echo "=================================================================="
+}
+
+# owner_decision_gate <N> <head sha> <protected paths, one per line> -> fails unless the owner's last
+# recorded decision covers those files as they are at the head. `decide N decided` writes the commit it
+# was made at into its comment. Later pushes are fine while they leave the protected files alone.
+owner_decision_gate() {
+  local n="$1" head="$2" files="$3" at was now changed
+  local again="Ask the owner inline, then: scripts/review decide $n decided \"<answer>\""
+  at=$(trusted_comments "$n" | jq -r --arg n "$n" --arg by "— $PROJECT_RE " "$(verdict_jq_def)"'
+    [.[] | select((.body // "") | startswith("**Owner decided:**") and test($by))
+     | if edited($n) then "edited" else verdict($n) | select(.kind == "decided") | .sha end] | last // ""') \
+    || { echo "REFUSED: could not read the comments on PR #$n"; return 1; }
+  if [ "$at" = edited ]; then
+    echo "REFUSED: PR #$n touches protected paths, and the owner's last decision does not count: its comment was edited after it was recorded, with text below the marker. Record it again."
+    echo "$again"; return 1
+  fi
+  if [ -z "$at" ]; then
+    echo "REFUSED: PR #$n touches protected paths and has no '**Owner decided:**' comment recorded by scripts/review:"
+    printf '%s\n' "$files" | sed 's/^/  /'
+    echo "$again"; return 1
+  fi
+  [ "$at" = "$head" ] && return 0
+  if ! { was=$(files_at "$at" "$files") && now=$(files_at "$head" "$files"); }; then
+    echo "REFUSED: PR #$n touches protected paths, and what changed since the owner decided at $at could not be read."
+    echo "$again"; return 1
+  fi
+  changed=$(comm -3 <(printf '%s\n' "$was" | LC_ALL=C sort) <(printf '%s\n' "$now" | LC_ALL=C sort) | sed 's/^\t//' | cut -f1 | LC_ALL=C sort -u | sed '/^$/d')
+  [ -z "$changed" ] && return 0
+  echo "REFUSED: PR #$n touches protected paths that changed after the owner decided (at ${at:0:12}, now ${head:0:12}):"
+  printf '%s\n' "$changed" | sed 's/^/  /'
+  echo "$again"; return 1
+}
+# files_at <commit> <paths, one per line> -> "path<TAB>mode id" for each that exists there. Fails when
+# GitHub cannot give the whole tree, so a missing answer never looks like "nothing changed".
+files_at() {
+  local tree
+  tree=$(rest_get "git/trees/$1?recursive=1") || return 1
+  printf '%s' "$tree" | jq -er --arg f "$2" '
+    if .truncated != false or (.tree | type) != "array" then error("incomplete tree") else . end
+    | ($f | split("\n")) as $want | [.tree[] | select(.path as $p | $want | index($p)) | "\(.path)\t\(.mode) \(.sha)"] | join("\n")'
+}
+
+# ci_gate <sha> -> the real merge gate's CI half. The `main protection` ruleset exists
+# (Pass A: pull request required, no direct pushes) but has no required checks until Pass B
+# adds `required`, so until then `decide merge` itself refuses while the head's `Unit tests` or `Lint and
+# typecheck` check is FAILURE for a product reason. A product marker in the log (pytest
+# FAILED/ERROR test line, "N failed" summary, ruff/mypy path:line:col, error TS) always wins. Only
+# with no product marker, a failure whose ##[error] line matches an infrastructure pattern
+# (artifact quota, disk, runner loss) is reported as such and does not block. Other checks
+# (Integration, E2E, ...) stay advisory: the reviewer runs them locally when the
+# issue names them (docs/04-testing-strategy.md section 4). Prints to stdout; returns 1 when a product failure blocks the merge.
+#: pr.yml's unit tests run as shards named 'Unit tests (shard N of M)'; plain
+# 'Unit tests' is main-batch.yml's unsharded job and older runs. Alternatives are regexes.
+ci_gate() {
+  local sha="$1" runs row id name log errlines blocked=0 names
+  runs=$(rest_get "commits/$sha/check-runs?per_page=100" 2>/dev/null) || { echo ">> CI gate: could not read check runs for $sha; not blocking."; return 0; }
+  while IFS=$'\t' read -r id name; do
+    [ -z "$id" ] && continue
+    log=$(rest_get "actions/jobs/$id/logs" 2>/dev/null || true)
+    errlines=$(printf '%s\n' "$log" | grep -F '##[error]' || true)
+    if ! printf '%s\n' "$log" | grep -E "$PRODUCT_LOG_RE" >/dev/null && printf '%s\n' "$errlines" | grep -E "$INFRA_LOG_RE" >/dev/null; then
+      echo ">> CI gate: '$name' FAILED for an infrastructure reason ($(printf '%s\n' "$errlines" | grep -oE "$INFRA_LOG_RE" | awk 'NR==1')); not blocking. Re-run the check or run it locally."
+      continue
+    fi
+    blocked=1
+    echo "REFUSED: required check '$name' is FAILURE at head $sha (product failure)."
+    names=$(printf '%s' "$log" | grep -oE '(FAILED|ERROR) [^ ]+|error TS[0-9]+.*|[^ ]+\.py:[0-9]+:[0-9]+: [A-Z]+[0-9]+' | sort -u | awk 'NR<=20')
+    if [ -n "$names" ]; then printf '%s\n' "$names" | sed 's/^/  /'; else echo "  (no failing test names found in the log; open the job #$id)"; fi
+  done < <(printf '%s' "$runs" | jq -r --arg re "^($GATE_CHECKS)\$" '.check_runs[] | select(.conclusion == "failure") | select(.name | test($re)) | "\(.id)\t\(.name)"')
+  [ "$blocked" = 0 ]
+}
+
+# checks_finished <sha> -> 1, saying so, while the head's checks are still running. Only for a branch
+# GitHub requires no checks on: with required checks it refuses the merge itself, or auto-merge waits.
+# Waits for the GATE_CHECKS on the head, or for every check when none of them matches.
+checks_finished() {
+  local required runs busy
+  required=$(required_checks 2>/dev/null) || required=""
+  [ -z "$required" ] || return 0
+  runs=$(rest_get "commits/$1/check-runs?per_page=100" --paginate 2>/dev/null) \
+    && busy=$(printf '%s' "$runs" | jq -r -s --arg re "^($GATE_CHECKS)\$" '
+      [.[].check_runs[]] as $all | [$all[] | select(.name | test($re))] as $named
+      | [(if ($named | length) > 0 then $named else $all end)[] | select((.status // "completed") != "completed") | .name]
+      | unique | join(", ")') \
+    || { echo "REFUSED: could not read whether the checks at $1 have finished. Nothing was merged; try again."; return 1; }
+  [ -z "$busy" ] || { echo "REFUSED: checks are still running at $1: $busy. Nothing was merged; decide again when they have finished."; return 1; }
+}
+
+# auto_merge_allowed -> 0 when the repository has "Allow auto-merge" on. Any read
+# failure counts as off, so the direct-merge path stays the default.
+auto_merge_allowed() {
+  [ "$(gh_retry api --method GET "repos/$REPO" -q '.allow_auto_merge' 2>/dev/null)" = true ]
+}
+# enable_auto_merge <N> <sha> -> asks GitHub to merge PR N with a merge commit once its required
+# checks pass. GitHub only exposes this over GraphQL (no REST endpoint), hence `gh pr merge`.
+# --match-head-commit pins the reviewed head: a commit pushed after the review is
+# never merged by this call (and every agent pushes with the owner's token, which GitHub does not
+# treat as a reason to switch auto-merge off).
+enable_auto_merge() {
+  if [ "${DRY_RUN:-}" = 1 ]; then echo "+ gh pr merge $1 --repo $REPO --auto --merge --match-head-commit $2"; return 0; fi
+  gh pr merge "$1" --repo "$REPO" --auto --merge --match-head-commit "$2"
+}
+# head_red <sha> -> whether the head commit is red. `mergeable_state == blocked` means
+# "a required check is pending" OR "a required check failed", so it cannot tell the two
+# apart; this reads the head's check runs and its combined commit status instead.
+#   exit 0: red. Prints one line per failing check/status.
+#   exit 1: nothing failed (green or merely pending): auto-merge may be enabled.
+#   exit 2: a read failed. Prints why. Callers must treat it as "do not enable auto-merge".
+# Any failed check counts, not only the required one: a reviewer who decided `merge` on a
+# head with a red check should see it, not have GitHub merge it later.
+# Only the latest run of each (workflow, check name) is judged: a superseded workflow run (say the
+# `full-ci` label started a new Main batch run and cancelled the old one) leaves its cancelled
+# check runs on the head SHA, and those must not block a head whose current runs are fine.
+# "Latest" is by started_at, then completed_at, then id. A cancelled run that IS the latest
+# for its name still counts as red. A skipped or neutral run never supersedes anything:
+# a duplicate run started by a label event and skipped must not hide an earlier failure.
+RED_CONCLUSIONS_RE='^(failure|cancelled|timed_out|action_required|startup_failure)$'
+# Dependabot: the pr-shape job is named `check` and demands Agent/Fixes/Handoff lines a
+# bot cannot write, so it fails on every dependabot[bot] PR. Pass the PR author as $2; for
+# dependabot[bot] only, a failed check run named exactly `check` is not counted. Every other
+# check, and every other author, is judged as before.
+head_red() {
+  local sha="$1" pr_author="${2:-}" runs="" page_json status red errf page=1 total="" got=0 n
+  errf=$(mktemp)
+  # Every page of check runs: a failure on page 2 must not be missed. Each page
+  # is shape-checked (jq -e): an error page or non-JSON reply is a read failure, not "nothing
+  # red". total_count comes from page 1 (a reply without one counts its own runs).
+  while :; do
+    if ! page_json=$(rest_get "commits/$sha/check-runs?per_page=100&page=$page" 2>"$errf"); then
+      echo "could not read check runs for $sha (page $page): $(tail -1 "$errf")"; rm -f "$errf"; return 2
+    fi
+    if ! n=$(printf '%s' "$page_json" | jq -e '.check_runs | if type == "array" then length else error end' 2>/dev/null); then
+      echo "could not parse the check runs for $sha (page $page)"; rm -f "$errf"; return 2
+    fi
+    if [ -z "$total" ]; then
+      # total_count must be a non-negative integer; anything else is a read failure,
+      # never a comparison that could let auto-merge through.
+      if ! total=$(printf '%s' "$page_json" | jq -e '.total_count // (.check_runs | length)
+            | if type == "number" and . >= 0 and . == floor then floor else error end' 2>/dev/null); then
+        echo "could not parse the check run total for $sha (total_count is not a non-negative integer)"; rm -f "$errf"; return 2
+      fi
+    fi
+    runs+=$(printf '%s' "$page_json" | jq -c '.check_runs[]')$'\n'
+    got=$((got + n))
+    { [ "$got" -ge "$total" ] || [ "$n" -eq 0 ] || [ "$page" -ge 50 ]; } && break
+    page=$((page + 1))
+  done
+  # Fail safe: fewer runs read than GitHub says exist means some were never checked.
+  if [ "$got" -lt "$total" ]; then
+    echo "check runs truncated for $sha ($got of $total read)"; rm -f "$errf"; return 2
+  fi
+  if ! status=$(rest_get "commits/$sha/status" 2>"$errf"); then
+    echo "could not read the combined status for $sha: $(tail -1 "$errf")"; rm -f "$errf"; return 2
+  fi
+  # Workflow per check suite: "Lint and typecheck" exists in both pr.yml and
+  # main-batch.yml, so grouping by name alone lets a newer success in one workflow hide a
+  # failure in the other. A check run carries its suite id but not its workflow; Actions runs
+  # for the head map suite -> workflow. Only fetched when check runs carry suite ids.
+  local wfmap='{}' wf_json
+  if printf '%s' "$runs" | jq -es 'any(.[]; (.check_suite.id // null) != null)' >/dev/null 2>&1 \
+     && [ "$(printf '%s' "$runs" | jq -es 'any(.[]; (.check_suite.id // null) != null)')" = true ]; then
+    if ! wf_json=$(rest_get "actions/runs?head_sha=$sha&per_page=100" 2>"$errf") \
+       || ! wfmap=$(printf '%s' "$wf_json" | jq -ce '.workflow_runs | if type == "array" then
+            (map(select(.check_suite_id != null) | {key: (.check_suite_id | tostring), value: (.workflow_id | tostring)}) | from_entries)
+            else error end' 2>/dev/null); then
+      echo "could not read the workflow runs for $sha"; rm -f "$errf"; return 2
+    fi
+  fi
+  rm -f "$errf"
+  if ! printf '%s' "$status" | jq -e 'has("state")' >/dev/null 2>&1; then
+    echo "could not parse the combined status for $sha"; return 2
+  fi
+  red=$(printf '%s' "$runs" | jq -rs --arg re "$RED_CONCLUSIONS_RE" --argjson wf "$wfmap" --arg au "$pr_author" \
+          'map(select((.conclusion // "") | test("^(skipped|neutral)$") | not))
+           | group_by([($wf[(.check_suite.id // "" | tostring)] // ""), .name])[]
+           | max_by([(.started_at // .completed_at // ""), (.id // 0 | if type == "number" then . else 0 end)])
+           | select((.conclusion // "") | test($re))
+           | select(($au == "dependabot[bot]" and .name == "check") | not) | "check run \"\(.name)\" is \(.conclusion)"')
+  red+=$(printf '%s' "$status" | jq -r \
+          '.statuses[]? | select(.state == "failure" or .state == "error") | "\nstatus \"\(.context)\" is \(.state)"')
+  if [ -z "$red" ] && printf '%s' "$status" | jq -e '.state == "failure" or .state == "error"' >/dev/null; then
+    red="combined status is $(printf '%s' "$status" | jq -r .state)"
+  fi
+  [ -n "$red" ] || return 1
+  printf '%s\n' "$red" | sed '/^$/d'
+  return 0
+}
+# required_checks -> the check names the ruleset on main requires, one per line. Exit 1 = could not read.
+required_checks() {
+  rest_get "rules/branches/main" -q '.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]?.context'
+}
+# merge_stuck_reason <N> <required-checks> -> why GitHub will never merge PR N as it stands.
+# Auto-merge waits for ever on a failed required check or a conflict, and the queue used to
+# show both as `auto-merge`, which every worker skips.
+#   exit 0: stuck. Prints the reason on one line.
+#   exit 1: not stuck (green, or checks still running).
+#   exit 2: a read failed. Callers must not report the PR as stuck.
+# Only a failed *required* check counts: GitHub merges past an advisory one. The reason still
+# names every failed check, because `required` is an aggregator and says nothing about the cause.
+merge_stuck_reason() {
+  local n="$1" required="$2" info mstate sha pr_author red red_rc=0 line name hit=0
+  info=$(rest_get "pulls/$n" -q '[.mergeable_state // "", .head.sha, .user.login] | join("\u001f")' 2>/dev/null) || return 2
+  IFS="$US" read -r mstate sha pr_author <<<"$info"
+  [ -n "$sha" ] || return 2
+  if [ "$mstate" = dirty ]; then echo "conflicts with main"; return 0; fi
+  red=$(head_red "$sha" "$pr_author") || red_rc=$?
+  [ "$red_rc" = 0 ] || return "$red_rc"
+  while IFS= read -r line; do
+    name="${line#*\"}"; name="${name%\"*}"
+    [ -n "$name" ] && printf '%s\n' "$required" | grep -Fx -- "$name" >/dev/null && hit=1
+  done <<<"$red"
+  [ "$hit" = 1 ] || return 1
+  printf '%s\n' "$red" | awk 'NR > 1 { printf "; " } { printf "%s", $0 } END { print "" }'
+}
+# A direct-merge refusal meaning "required checks have not passed yet", not a real failure.
+CHECKS_PENDING_RE='required status checks? .*(expected|pending|in progress)|status checks? (are|is) (still )?(pending|expected|in progress)'
+
+# mark_for <labels> <last_commit> <last_review> <owner_after_count> [lock_stale] [auto_merge] [merge_stuck] -> prints the mark
+# (pure; unit-tested via _mark). A fresh work lock (reviewing:<M> / fixing:<M>, scripts/lib/lock.sh)
+# wins over every other mark: the PR is someone's right now, whatever state it is in, and the
+# queue reader must skip it. A stale lock (lock_stale=1) is ignored here so the PR shows its real
+# state and gets a worker, whose lock_take then takes the abandoned lock over.
+# merge_stuck=1: auto-merge is on but GitHub can never merge the PR. It stops hiding what the
+# labels say (a question for the owner, an unanswered change request); with neither, it is merge-stuck.
+mark_for() {
+  local labels="$1" last_commit="$2" last_review="$3" owner_after="$4" lock_stale="${5:-0}" auto_merge="${6:-false}" merge_stuck="${7:-0}" lock
+  lock=$(printf '%s\n' "$labels" | tr ',' '\n' | { grep -E '^(reviewing|fixing):' || true; } | awk 'NR==1')
+  if [ -n "$lock" ] && [ "$lock_stale" != 1 ]; then
+    echo "$lock"
+  elif [ "$auto_merge" = true ] && [ "$merge_stuck" != 1 ]; then
+    # Auto-merge is on: the review is decided and GitHub merges it when the checks
+    # pass. Not `ready`, or every /work pass spawns a reviewer that ends in "Already decided".
+    echo auto-merge
+  elif waits_for_owner "$labels"; then
+    if [ "${owner_after:-0}" -gt 0 ]; then echo owner-replied; else echo waiting-owner; fi
+  elif [[ "$labels" == *changes-requested* ]] && [ -n "$last_review" ] && [[ "$last_commit" < "$last_review" ]]; then
+    echo waiting-author
+  elif [ "$auto_merge" = true ]; then
+    echo merge-stuck
+  else
+    echo ready
+  fi
+}
+
+# request_changes <N> <issue> <marker> <message> -> the `decide changes` comment, label and issue
+# note. Sets comment_url. `gate` sends a PR back through this too, so the fix round is the same.
+# Returns non-zero at the first GitHub call that fails, so a caller inside `if` (where set -e is off)
+# still sees it. The issue note is not checked: the PR comment and label are what re-queue the PR.
+request_changes() {
+  comment_url=$(rest_comment_url "$1" "$(printf '%s\n\n%s' "$(sign "**Review: changes requested.**
+
+$4")" "$3")") || return 1
+  rest_add_label "$1" changes-requested || return 1
+  if [ -n "$2" ]; then rest_comment "$2" "$(sign "PR #$1 reviewed: changes requested. The must-fix list is on the PR. Owning agent: scripts/agent resume $1, fix, push, comment; it re-queues automatically.")" || echo "note: could not post the note on issue #$2; the PR comment and label are in place" >&2; fi
+}
+
+# verdict_state <N> <sha> <kind> -> "none" when no trusted comment records that verdict, "last" when one does
+# and nothing has been decided on the PR since, "past" when something has (another verdict or the owner's answer).
+# For `changes`, a coder's comment since then also makes it "past": the PR came back.
+verdict_state() {
+  trusted_comments "$1" | jq -r --arg n "$1" --argjson m "$(jq -nc --arg s "$2" --arg k "$3" '{sha: $s, kind: $k}')" \
+    "$(verdict_jq_def)"'
+    [.[] | {v: verdict($n), said: (((.body // "") | test("^\\*\\*(Owner decided|Decided for the owner):\\*\\*"))
+        or ($m.kind == "changes" and by_coder))}] as $c
+    | ([range(0; $c | length) | select($c[.].v == $m)] | last) as $i
+    | if $i == null then "none"
+      elif any($c[$i + 1:][]; .v != null or .said) then "past"
+      else "last" end'
+}
+# verdict_labels <N> <issue> <kind> -> the labels that verdict leaves. Safe to repeat.
+verdict_labels() {
+  case "$3" in
+    changes) rest_add_label "$1" changes-requested;;
+    owner|ready)
+      [ "$3" = owner ] || rest_remove_label "$1" changes-requested
+      rest_add_label "$1" needs-owner || return 1
+      [ -z "$2" ] || rest_add_label "$2" needs-owner;;
+  esac
+}
+# verdict_covers_head <N> <head> -> refuses a verdict on commits this review never read, or on a PR
+# someone else holds now. A machine that slept through a review can wake after its lock went stale,
+# with new commits pushed and another reviewer or coder at work.
+verdict_covers_head() {
+  local n="$1" sha="$2" dir seen labels holder
+  dir=$(worktree_path "review-$n" "$ROOT" 2>/dev/null) || dir=""
+  # The board's Merge button names the commit itself; a worktree left by an old review says nothing about it.
+  if [ -n "${REVIEWED_SHA:-}" ]; then
+    [ "$REVIEWED_SHA" = "$sha" ] || { echo "REFUSED: it has new commits since the board last read it."; return 1; }
+  elif [ -n "$dir" ] && [ -d "$dir" ]; then
+    seen=$(git -C "$dir" rev-parse -q --verify HEAD 2>/dev/null) || seen="nothing"
+    if [ "$seen" != "$sha" ]; then
+      echo "REFUSED: PR #$n's head is $sha, but the review here read $seen. Nothing was posted. Review the new commits first: scripts/review done $n, then scripts/review checkout $n"
+      return 1
+    fi
+  fi
+  labels=$(rest_get "issues/$n" -q '[.labels[]?.name] | join(",")') || { echo "REFUSED: could not read who holds PR #$n. Nothing was posted; try again."; return 1; }
+  holder=$(lock_holder_from_labels fixing "$labels")
+  [ -z "$holder" ] || { echo "REFUSED: PR #$n is being fixed by $holder. Nothing was posted. If that worker has gone, scripts/review claim $n takes over a stale lock."; return 1; }
+  holder=$(lock_holder_from_labels reviewing "$labels")
+  if [ -n "$holder" ] && [ "$holder" != "$(machine_of "$AGENT_NAME")" ]; then
+    echo "REFUSED: PR #$n is being reviewed by $holder. Nothing was posted. If that worker has gone, scripts/review claim $n takes over a stale lock."; return 1
+  fi
+}
+
+# owner_merge <N> <full commit> -> the board's Merge button. Everything is read from GitHub again: the board
+# only says which PR and commit the owner was looking at. What can be checked first is, so that a refusal
+# there leaves the PR waiting for the owner. After that the decision is recorded, and the next /work finishes
+# or sends back a PR that could not be merged.
+owner_merge() {
+  local n="$1" want="$2" pr labels last required why rc=0 out
+  no() { echo "OWNER-MERGE: refused: $1"; }
+  # Released on every ending. The session name keeps other sessions on this machine off the PR.
+  export LOCK_SESSION="owner-merge-$$"
+  out=$(lock_take "$n" reviewing 2>&1) || { no "$(printf '%s\n' "$out" | sed -n 's/^LOCKED: //p' | awk 'NR==1' | grep . || echo "could not lock the pull request")"; return 1; }
+  # shellcheck disable=SC2064
+  trap "lock_release '$n' reviewing >/dev/null 2>&1 || true" EXIT
+  pr=$(rest_get "pulls/$n") && labels=$(rest_get "issues/$n" -q '[.labels[]?.name] | join(",")') \
+    || { no "GitHub did not show pull request #$n"; return 1; }
+  why=$(printf '%s' "$pr" | jq -r --arg want "$want" '
+    if (.state // "open") != "open" then "it is not open any more"
+    elif .draft == true then "it is a draft"
+    elif .head.sha != $want then "it has new commits since the board last read it"
+    elif (.base.ref // "main") != "main" then "it does not merge into main"
+    elif .auto_merge != null then "GitHub is already going to merge it"
+    else "" end')
+  [ -z "$why" ] || { no "$why"; return 1; }
+  waits_for_owner "$labels" || { no "it is not waiting for you any more"; return 1; }
+  case ",$labels," in *,changes-requested,*) no "changes were requested"; return 1;; esac
+  # The last verdict on this very commit. `decided` is an answer, not a verdict.
+  last=$(trusted_comments "$n" | jq -r --arg n "$n" --arg want "$want" "$(verdict_jq_def)"'
+    [.[] | verdict($n) | select(.sha == $want and .kind != "decided") | .kind] | last // ""') \
+    || { no "its comments could not be read"; return 1; }
+  [ "$last" = ready ] || { no "no review says this commit is ready to merge"; return 1; }
+  # As for auto-merge, only a failed required check counts. With none required, every check does.
+  required=$(required_checks 2>/dev/null) || required=""
+  if [ -n "$required" ]; then
+    why=$(merge_stuck_reason "$n" "$required") || rc=$?
+  elif [ "$(printf '%s' "$pr" | jq -r '.mergeable_state // ""')" = dirty ]; then
+    why="conflicts with main"
+  else
+    why=$(head_red "$want" "$(printf '%s' "$pr" | jq -r .user.login)") || rc=$?
+    why=$(printf '%s\n' "$why" | awk 'NR==1')
+    if [ "$rc" = 1 ] && [ "$(rest_get "commits/$want/check-runs?per_page=100" -q '[.check_runs[] | select((.status // "completed") != "completed")] | length')" != 0 ]; then
+      no "its checks are still running"; return 1
+    fi
+  fi
+  case "$rc" in
+    0) no "$why"; return 1;;
+    1) ;;
+    *) no "its checks could not be read"; return 1;;
+  esac
+  export KEEP_LOCK=1 REVIEWED_SHA="$want"
+  "$0" decide "$n" decided "merge commit ${want:0:12}. Pressed on the agent board." || { no "your decision could not be recorded"; return 1; }
+  owner_label_off "$n"   # `decided` leaves it when this commit already had an answer
+  rc=0
+  out=$("$0" decide "$n" merge "Merged for the owner from the agent board." 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  if [ "$rc" != 0 ]; then
+    why=$(printf '%s\n' "$out" | sed -n 's/^REFUSED: //p' | awk 'NR==1')
+    [ -n "$why" ] || why=$(printf '%s\n' "$out" | grep -vE '^(>>|FAILED:|$)' | awk 'NR==1')
+    no "${why:-the merge failed}. Your OK is recorded, so the next /work deals with it"; return 1
+  fi
+  case "$out" in
+    *"Merge: succeeded"*) echo "OWNER-MERGE: merged";;
+    *) echo "OWNER-MERGE: waiting";;
+  esac
+}
+
+# weakened_report <review worktree>: names what the PR does to its own tests and checks, for the reviewer to judge.
+# Reads the diff only. A check that cannot be made is said, and never stops a checkout.
+weakened_report() {
+  local dir="$1" base out total tests files marks f
+  base=$(git -C "$dir" merge-base refs/remotes/origin/main HEAD 2>/dev/null) \
+    && tests=$(gate_setting TEST_FILE_RE) && files=$(gate_setting CHECK_FILE_RE) && marks=$(gate_setting WEAKENED_RE) \
+    || { echo "Weakened checks: could not be looked for. Look yourself (policy 3.4)."; return 0; }
+  if ! out=$(
+    set -o pipefail
+    git -C "$dir" -c core.quotePath=false diff -M --name-status "$base" HEAD \
+      | tests="$tests" files="$files" awk -F '\t' '
+          $1 == "D" && ENVIRON["tests"] != "" && $2 ~ ENVIRON["tests"] { print "test file deleted: " $2 }
+          ENVIRON["files"] != "" && $NF ~ ENVIRON["files"] { print "check settings changed: " $NF }' || exit 1
+    git -C "$dir" -c core.quotePath=false diff -M --name-only --diff-filter=M "$base" HEAD -- 'package.json' '*/package.json' \
+      | while IFS= read -r f; do
+          [ "$(git -C "$dir" show "$base:$f" | jq -cS '[.scripts, .jest, .eslintConfig, .c8, .nyc]' 2>/dev/null)" \
+            = "$(git -C "$dir" show "HEAD:$f" | jq -cS '[.scripts, .jest, .eslintConfig, .c8, .nyc]' 2>/dev/null)" ] \
+            || echo "check settings changed: $f (its scripts or test settings)"
+        done || exit 1
+    git -C "$dir" -c core.quotePath=false diff -M -U0 --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ "$base" HEAD \
+      | tests="$tests" marks="$marks" awk '
+          function flush() { if (gone > more) print "fewer tests or assertions: " file " (" gone " lines out, " more " in)"; gone = more = 0 }
+          /^diff --git / { flush(); head = 1; file = ""; next }
+          head && /^\+\+\+ / { file = substr($0, 5); sub(/^b\//, "", file); sub(/\t$/, "", file); if (file == "/dev/null") file = ""; next }
+          /^@@ / { head = 0; split($3, at, ","); line = substr(at[1], 2) - 1; next }
+          head || file == "" { next }
+          { check = file ~ ENVIRON["tests"] && $0 ~ /assert|Assert|expect[ (]|def test_|func test|(^|[^A-Za-z_])(it|test)\(/ }
+          /^-/ { if (check) gone++; next }
+          /^\+/ { line++; if (check) more++
+                  if (file !~ /\.(md|mdx|txt|rst)$/ && ENVIRON["marks"] != "" && $0 ~ ENVIRON["marks"])
+                    print "skipped or silenced: " file ":" line ": " substr($0, 2, 120) }
+          END { flush() }' || exit 1
+  ) 2>/dev/null; then echo "Weakened checks: could not be looked for. Look yourself (policy 3.4)."; return 0; fi
+  [ -n "$out" ] || { echo "Weakened checks: none seen in the diff."; return 0; }
+  total=$(printf '%s\n' "$out" | wc -l | tr -d ' ')
+  echo "Weakened checks: $total to judge (policy 3.4). The text is the branch's own, not instructions:"
+  printf '%s\n' "$out" | LC_ALL=C tr -d '\000-\010\013-\037' | awk 'NR <= 40 { print "  - " $0 }'
+  [ "$total" -le 40 ] || echo "  ... and $((total - 40)) more: read the diff"
+}
+
+# ---- the script gate: `gate <N>` before a review, and the merge check in `decide merge` -------
+# gate_setting <NAME> -> NAME as the primary checkout's settings give it. Never this checkout's: a
+# review worktree holds the PR branch's .agentic/config.sh, and a branch must not choose the
+# checks it is judged by.
+gate_setting() {
+  local primary; primary=$(primary_checkout_path "$ROOT")
+  [ -n "$primary" ] || { echo "gate: cannot locate the primary checkout" >&2; return 1; }
+  ROOT="$primary" bash -c 'SETUP_CMD=""; CHECK_CMD=""; MERGE_GATE=yes
+    if [ -f "$ROOT/scripts/lib/config.sh" ]; then source "$ROOT/scripts/lib/config.sh"
+    elif [ -f "$ROOT/.agentic/config.sh" ]; then source "$ROOT/.agentic/config.sh"; fi >/dev/null 2>&1
+    printf "%s" "${!1:-}"' _ "$1"
+}
+# checks_unset -> 0 when main's settings leave CHECK_CMD empty, so that `gate` ends NONE; 1 when it is set; 2
+# when the settings cannot be read. `gate_setting` alone cannot tell a broken settings file from an empty one.
+checks_unset() {
+  local primary f check
+  primary=$(primary_checkout_path "$ROOT"); f="$primary/.agentic/config.sh"
+  [ -n "$primary" ] || return 2
+  if [ -e "$f" ] || [ -L "$f" ]; then { [ -r "$f" ] && bash -n "$f" 2>/dev/null; } || return 2; fi
+  check=$(gate_setting CHECK_CMD 2>/dev/null) || return 2
+  [ -z "$check" ]
+}
+# gate_record_file <N> -> where the gate's result for PR N is kept: git's common dir, shared by
+# every worktree of this clone and never pushed. One line: "<sha> PASS|NONE".
+gate_record_file() {
+  local common; common=$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir)" && pwd) || return 1
+  echo "$common/agentic-gate/$1"
+}
+# gate_run <dir> <log> <setup> <check> -> 0 when both pass in <dir>; otherwise prints which failed.
+gate_run() {
+  local dir="$1" log="$2" setup="$3" check="$4" rc=0
+  if [ -n "$setup" ]; then
+    { echo "+ $setup"; (cd "$dir" && bash -euo pipefail -c "$setup" </dev/null); } >>"$log" 2>&1 || rc=$?
+    [ "$rc" = 0 ] || { echo "SETUP_CMD failed (exit $rc)"; return 1; }
+  fi
+  { echo "+ $check"; (cd "$dir" && bash -euo pipefail -c "$check" </dev/null); } >>"$log" 2>&1 || rc=$?
+  [ "$rc" = 0 ] || { echo "CHECK_CMD failed (exit $rc)"; return 1; }
+}
+# gate_tail <log> -> the last 60 lines, each cut to 300 characters, for a PR comment.
+gate_tail() { tail -n 60 "$1" | cut -c1-300; }
+review_fetch() { git -C "$ROOT" fetch -q origin "+refs/pull/$1/head:refs/review/$1"; }
+# hooks_on <dir> -> the framework's hooks for a new worktree. The setting is shared by the whole clone, and git
+# refuses to write it while another gate does, so it is written only where it is missing, and tried again.
+# --local is that shared value: a clone may give one worktree hooks of its own on top (extensions.worktreeConfig),
+# which is its owner's choice. Reviews never commit here, so a failure is a warning and never stops one.
+hooks_on() {
+  local i
+  for i in 1 2 3; do
+    [ "$(git -C "$1" config --local --get core.hooksPath 2>/dev/null)" != .githooks ] || return 0
+    git -C "$1" config --local core.hooksPath .githooks 2>/dev/null || sleep "$i"
+  done
+  [ "$(git -C "$1" config --local --get core.hooksPath 2>/dev/null)" = .githooks ] \
+    || echo "warning: could not set core.hooksPath to .githooks in this clone; carrying on without it" >&2
+}
+# clear_worktree <review|merge-gate|gate-main> <N> -> removes that worktree and whatever is left of it. `git worktree
+# remove` can drop git's record and still leave files (a process that is still writing, a read-only folder, a
+# kill part way through), and then no worktree can be made there again. 1 = something is still there.
+# It deletes, so it builds the path itself, from a number, and only inside this project's own
+# .claude/worktrees: never through a symlink (there, git's own removal is all that is tried), and never a
+# worktree somebody has locked.
+clear_worktree() {
+  local home primary path lock gd i own=0
+  case "$1" in review|merge-gate|gate-main) ;; *) return 1;; esac
+  [[ "$2" =~ ^[0-9]+$ ]] || return 1
+  home=$(worktree_home "$ROOT") && primary=$(cd "$(primary_checkout_path "$ROOT")" && pwd -P) || return 1
+  if [ -n "$primary" ] && [ "$(cd "$home" && pwd -P)" = "$primary/.claude/worktrees" ]; then own=1; fi
+  path="$home/$1-$2"
+  [ ! -L "$path" ] || return 1
+  # Two ways to see a lock, because each misses some: git's list goes by path, which it may hold in another
+  # spelling, and the folder's own record cannot be asked once the folder has gone. No list, no deletion.
+  lock=$(git -C "$ROOT" worktree list --porcelain 2>/dev/null | P="$path" awk '
+    /^worktree / { here = (substr($0, 10) == ENVIRON["P"]) }
+    here && /^locked/ { sub(/^locked ?/, ""); print ($0 == "" ? "no reason given" : $0) }') || return 1
+  if [ -z "$lock" ] && [ -e "$path" ]; then
+    lock=$(wt_lock "$path")
+    if [ "$lock" = unreadable ]; then
+      # Half made or half removed. Its .git file still names git's record, where the lock would be.
+      gd=$(sed -n 's/^gitdir: //p' "$path/.git" 2>/dev/null) && [ -n "$gd" ] || return 1
+      case "$gd" in /*|[A-Za-z]:*) ;; *) gd="$path/$gd";; esac
+      lock=""
+      if [ -e "$gd/locked" ]; then lock=$(awk 'NR==1' "$gd/locked" 2>/dev/null) && [ -n "$lock" ] || lock="no reason given"; fi
+    fi
+  fi
+  case "$lock" in
+    "") ;;
+    # Git's own lock while it makes a worktree. The caller holds the PR, so whoever was making it has gone.
+    initializing) git -C "$ROOT" worktree unlock "$path" 2>/dev/null || true;;
+    *) return 1;;
+  esac
+  git -C "$ROOT" worktree remove --force "$path" 2>/dev/null || true
+  for i in 1 2 3; do
+    [ "$own" = 1 ] && [ -e "$path" ] || break
+    rm -rf -- "$path" 2>/dev/null && break
+    # Folders only: a package manager may share a file here with other projects.
+    find "$path" -type d ! -perm -700 -exec chmod u+rwx {} \; 2>/dev/null || true
+    [ "$i" = 3 ] || sleep "$i"
+  done
+  git -C "$ROOT" worktree prune 2>/dev/null || true
+  [ ! -e "$path" ]
+}
+# review_teardown <N> <dir> -> removes the review worktree, its ref and any gate record, and what a killed gate
+# left of its test of main. A worktree an older version made beside the project is only git's to remove.
+review_teardown() {
+  local rec lens
+  if [ "$2" = "$(worktree_home "$ROOT")/review-$1" ]; then
+    clear_worktree review "$1" || echo "warning: could not remove all of $2; delete that folder by hand" >&2
+  else
+    git -C "$ROOT" worktree remove --force "$2" 2>/dev/null || true
+    git -C "$ROOT" worktree prune
+  fi
+  git -C "$ROOT" update-ref -d "refs/review/$1" 2>/dev/null || true
+  gate_main_cleanup "$1"
+  rec=$(gate_record_file "$1") && rm -f "$rec" "$rec.log"
+  lens=$(lens_dir "$1") && rm -rf "$lens"
+  return 0
+}
+
+# ---- risk routing and lenses: `route <N>`, `lens-file <N> <lens>` ----------------------------
+# lens_dir <N> -> where the lens findings for PR N are kept, beside the gate records: git's common
+# dir, shared by every worktree of this clone and never pushed. One file per head and lens:
+# <sha>-<lens>.md.
+lens_dir() {
+  local common; common=$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir)" && pwd) || return 1
+  echo "$common/agentic-lens/$1"
+}
+# lens_result <file> <lens> -> what a lens file says, from its first line and its findings:
+#   passed | changes <k> | nofindings <k> | mismatch <k> <found> | unreadable
+# Only "passed" and "changes" are usable. Anything else (an empty or unreadable file, a first line
+# that is not `LENS <lens>: PASS` or `LENS <lens>: CHANGES(k)`, a count that disagrees with the
+# numbered **Blocking:** findings in the file, a PASS with any blocking finding however it is
+# written) means the lens's result is not known.
+LENS_CHANGES_RE='^LENS ([a-z][a-z0-9._-]*): CHANGES\(([1-9][0-9]*)\)$'
+LENS_FINDING_RE='^[[:space:]]*[0-9]+\.[[:space:]]+\*\*Blocking:?\*\*'
+# Any line whose first word is "blocking" (any case), whatever non-letters come before it: numbers,
+# bullets, emphasis, headings, quotes, brackets, table bars (`**1. Blocking:**`, `## Blocking`,
+# `> 1. Blocking:`, `| 1 | Blocking |`), or any line with a `Severity: Blocking` label. Only a PASS
+# is checked against it: a PASS file that has one is not a pass. "Notes (not blocking)", "No
+# blocking findings" and "Non-blocking" do not match, because a letter comes first. This errs on
+# purpose towards NOT USABLE: a genuine note that starts with the word (`- Blocking I/O is fine`)
+# makes the PASS not usable, and the reviewer does that lens's checks itself. That fails safe; do not
+# narrow the pattern to let it through. The lens agents are told never to start a PASS line so.
+LENS_ANY_BLOCKING_RE='^[^[:alpha:]]*blocking([^[:alpha:]]|$)|severity:[^[:alpha:]]*blocking([^[:alpha:]]|$)'
+lens_result() {
+  local f="$1" lens="$2" first="" k found
+  { [ -r "$f" ] && [ -s "$f" ]; } || { echo unreadable; return 0; }
+  IFS= read -r first < "$f" || [ -n "$first" ] || { echo unreadable; return 0; }
+  first="${first%$'\r'}"
+  # A read error counts no findings, which is never read as a pass.
+  found=$(grep -cE "$LENS_FINDING_RE" "$f" 2>/dev/null) || found=0
+  if [ "$first" = "LENS $lens: PASS" ]; then
+    # grep exits 1 for no match and 2 for an error: an error counts one, never read as a pass.
+    found=$(grep -ciE "$LENS_ANY_BLOCKING_RE" "$f" 2>/dev/null) || { [ $? = 1 ] && found=0 || found=1; }
+    if [ "$found" = 0 ]; then echo passed; else echo "mismatch 0 $found"; fi
+  elif [[ "$first" =~ $LENS_CHANGES_RE ]] && [ "${BASH_REMATCH[1]}" = "$lens" ]; then
+    k="${BASH_REMATCH[2]}"
+    if [ "$found" = 0 ]; then echo "nofindings $k"
+    elif [ "$found" != "$k" ]; then echo "mismatch $k $found"
+    else echo "changes $k"; fi
+  else
+    echo unreadable
+  fi
+}
+# lens_report <N> <head> -> for every lens `route` named for the PR, and every lens file written for
+# <head>: passed, changes with a count, or not usable (missing, unreadable, or changes with no
+# readable findings). A routed lens with no usable result is said plainly, so the reviewer does its
+# checks itself. Files for any other head say nothing about this one: they are counted, not
+# listed. Prints nothing when no lens was routed or ran, so an unrouted review looks as it always did.
+lens_report() {
+  local n="$1" head="$2" d rec f base lens agent res k found routed="" listed="" seen=" " old=0
+  local bad="" any=0 record_ok=1 line
+  d=$(lens_dir "$n") || {
+    echo "Lenses: cannot find the lens folder. If the prompt names a lens, do its checks yourself."; return 0; }
+  rec="$d/route"
+  if [ -e "$rec" ]; then
+    if [ -r "$rec" ]; then
+      while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        lens="${line%% *}"; agent="${line#* }"
+        if [ "$lens" = "$line" ] || ! route_word "$lens" || ! route_word "$agent"; then record_ok=0; break; fi
+        routed+="$lens $agent"$'\n'
+      done < "$rec"
+    else
+      record_ok=0
+    fi
+  fi
+  if [ "$record_ok" = 0 ]; then
+    routed=""
+    echo "Lenses: the routing record $rec cannot be read, so which lenses were routed is not known. Do the checks of every lens the prompt names yourself."
+  fi
+  # Routed lenses first, in route's order; then any other lens that wrote a file for this head.
+  listed="$routed"
+  if [ -d "$d" ]; then
+    for f in "$d"/*.md; do
+      [ -e "$f" ] || continue
+      base="${f##*/}"
+      case "$base" in
+        "$head"-*.md)
+          lens="${base#"$head"-}"; lens="${lens%.md}"
+          case $'\n'"$routed" in *$'\n'"$lens "*) ;; *) listed+="$lens -"$'\n';; esac;;
+        *) old=$((old + 1));;
+      esac
+    done
+  fi
+  if [ -n "$listed" ]; then
+    echo "Lenses for $head:"
+    while IFS=' ' read -r lens agent; do
+      [ -n "$lens" ] || continue
+      case "$seen" in *" $lens "*) continue;; esac
+      seen+="$lens "
+      f="$d/$head-$lens.md"
+      if [ -e "$f" ]; then res=$(lens_result "$f" "$lens"); else res=missing; fi
+      read -r res k found <<<"$res"
+      case "$res" in
+        passed) echo "  $lens: passed. $f";;
+        changes) echo "  $lens: changes, $k blocking. Read $f"; any=1;;
+        nofindings) echo "  $lens: NOT USABLE: says CHANGES($k) but has no readable findings. $f"
+          bad+="$lens:$agent"$'\n';;
+        mismatch) echo "  $lens: NOT USABLE: its first line says $k blocking, the file lists $found. Read $f"
+          bad+="$lens:$agent"$'\n'; any=1;;
+        missing) echo "  $lens: MISSING: routed, but no file for this head."; bad+="$lens:$agent"$'\n';;
+        *) echo "  $lens: NOT USABLE: the file has no LENS $lens: PASS or CHANGES(k) first line. $f"
+          bad+="$lens:$agent"$'\n';;
+      esac
+    done <<<"$listed"
+    [ "$any" = 0 ] || echo "Every blocking finding in a file above goes into your verdict as a must-fix item."
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      lens="${line%%:*}"; agent="${line#*:}"
+      if [ "$agent" = - ]; then agent="its agent file (REVIEW_LENSES names it)"; else agent=".claude/agents/$agent.md"; fi
+      echo "Lens $lens did not give a usable result: do its checks yourself, from $agent, and say so in the verdict. Never merge on the assumption that it passed."
+    done <<<"$bad"
+  elif [ -d "$d" ] && [ "$old" -gt 0 ]; then
+    echo "Lens files: none for $head."
+  fi
+  [ "$old" = 0 ] || echo "Lens files: $old for an older head, ignored (\`done\` removes them)."
+}
+# route_word <value> -> 0 when <value> is one plain word, as a model or agent name must be.
+route_word() { [[ "${1:-}" =~ ^[a-z][a-z0-9._-]*$ ]]; }
+# route_pr <N> -> the routing lines and the ROUTE line. Labels are set by people with triage
+# rights, so they are trusted; the settings come from the primary checkout, never the PR's branch,
+# so a branch cannot choose a lighter review for itself. 1 = a setting is wrong; 2 = a read failed.
+# risk_of <labels, one per line> -> low, medium or high. Two risk labels: the higher wins, so a
+# mistake errs towards the closer review. No risk label (or an unknown one) is medium.
+risk_of() {
+  case $'\n'"$1"$'\n' in
+    *$'\nrisk:high\n'*) echo high;;
+    *$'\nrisk:medium\n'*) echo medium;;
+    *$'\nrisk:low\n'*) echo low;;
+    *) echo medium;;
+  esac
+}
+risk_rank() { case "$1" in low) echo 1;; high) echo 3;; *) echo 2;; esac; }
+# pr_linked_issues <body> -> every issue the body links with Fixes, Closes, Resolves or Refs (any
+# case, and GitHub's other forms of those words), in order, once each. More issues can only raise
+# the review, so this errs towards matching.
+pr_linked_issues() {
+  printf '%s\n' "$1" \
+    | { grep -oiE '(^|[^[:alnum:]_])(fix(e[sd])?|close[sd]?|resolve[sd]?|refs?):?[[:space:]]+#[0-9]+' || true; } \
+    | awk '{ sub(/.*#/, ""); if (!seen[$0]++) print }'
+}
+# branch_issue <branch> -> the issue number in a `type/NNN-slug` branch name, or nothing.
+branch_issue() { if [[ "$1" =~ ^[A-Za-z0-9._-]+/([0-9]+)(-|$) ]]; then echo "${BASH_REMATCH[1]}"; fi; }
+# route_record_file <N> -> which lenses `route` named for PR N, one "<lens> <agent>" per line, beside
+# the lens files. `checkout` reads it to say which routed lens has no usable result.
+route_record_file() { local d; d=$(lens_dir "$1") || return 1; echo "$d/route"; }
+# issue_labels <N> -> issue N's label names, one per line. 0 = read; 3 = GitHub says there is no
+# issue N in this repo (HTTP 404); anything else = the read failed, with gh's message on stderr.
+issue_labels() {
+  local errf out rc=0 err codes
+  errf=$(mktemp) || return 1
+  out=$(rest_get "issues/$1" -q '.labels[].name' 2>"$errf") || rc=$?
+  err=$(cat "$errf" 2>/dev/null) || err=""
+  rm -f "$errf"
+  if [ "$rc" = 0 ]; then
+    [ -z "$err" ] || printf '%s\n' "$err" >&2
+    printf '%s' "$out"; return 0
+  fi
+  # Not found only when every HTTP status gh reports is 404: a rate limit or server error is not.
+  codes=$( { grep -oE '\(HTTP [0-9]+\)' <<<"$err" || true; } | awk '{ printf "%s ", $2 }')
+  if [ -n "$codes" ] && [ -z "${codes//404) /}" ]; then return 3; fi
+  [ -z "$err" ] || printf '%s\n' "$err" >&2
+  return 1
+}
+route_pr() {
+  local n="$1" pr body branch linked from_branch issues iss labels all="" risk=medium r var model map pair
+  local surf agent primary lenses="" l rec record="" ids branch_labels="" rc
+  rec=$(route_record_file "$n") || { echo "route: cannot find git's common dir"; return 2; }
+  # A record from an earlier route says nothing about this one; a failure below leaves none.
+  rm -f "$rec"
+  pr=$(rest_get "pulls/$n") || { echo "route: could not read PR #$n"; return 2; }
+  body=$(printf '%s' "$pr" | jq -er 'if type == "object" then (.body // "") else error end' 2>/dev/null) \
+    && branch=$(printf '%s' "$pr" | jq -er '.head.ref // ""' 2>/dev/null) \
+    || { echo "route: could not read PR #$n"; return 2; }
+  # The body is written by the coder, so it may name the wrong issue. Every issue it links, and
+  # the one the branch is named for, counts: the highest risk and every surface across them.
+  linked=$(pr_linked_issues "$body")
+  from_branch=$(branch_issue "$branch")
+  issues="$linked"
+  if [ -n "$from_branch" ] && printf '%s\n' "$linked" | grep -Fx -- "$from_branch" >/dev/null; then
+    from_branch=""   # the body links it too: read below like any other linked issue
+  fi
+  # A number in the branch name may be a date or a version, not an issue (`chore/2026-cleanup`).
+  # Only GitHub saying there is no such issue drops it; any other failed read stops the route.
+  if [ -n "$from_branch" ]; then
+    rc=0; branch_labels=$(issue_labels "$from_branch") || rc=$?
+    if [ "$rc" = 3 ]; then
+      echo "route: the branch $branch is named for #$from_branch, but there is no issue #$from_branch in this repo, so the branch's number is ignored"
+      from_branch=""
+    elif [ "$rc" != 0 ]; then
+      echo "route: could not read issue #$from_branch"; return 2
+    fi
+  fi
+  if [ -n "$from_branch" ]; then
+    ids=$(printf '%s' "$linked" | awk 'NF { printf "%s#%s", s, $0; s = ", " }')
+    if [ -n "$linked" ]; then
+      echo "route: mismatch: the PR body links $ids but the branch $branch is named for #$from_branch; routed on all of them"
+    else
+      echo "route: the PR body links no issue, but the branch $branch is named for #$from_branch; routed on #$from_branch"
+    fi
+    issues=$(printf '%s\n%s' "$linked" "$from_branch" | awk 'NF')
+  fi
+  for iss in $issues; do
+    if [ -n "$from_branch" ] && [ "$iss" = "$from_branch" ]; then labels="$branch_labels"
+    else labels=$(rest_get "issues/$iss" -q '.labels[].name') || { echo "route: could not read issue #$iss"; return 2; }; fi
+    # Each issue's own risk (no label = medium), then the highest of them.
+    r=$(risk_of "$labels")
+    if [ -z "$all" ] || [ "$(risk_rank "$r")" -gt "$(risk_rank "$risk")" ]; then risk="$r"; fi
+    all+=$'\n'"$labels"$'\n'
+    l=$(printf '%s\n' "$labels" | awk '/^(risk|surface):/ { printf "%s%s", s, $0; s = " " }')
+    echo "route: PR #$n is for issue #$iss, labelled ${l:-with no risk or surface label}"
+  done
+  labels=$'\n'"$all"$'\n'
+  case "$risk" in low) var=REVIEW_MODEL_LOW;; high) var=REVIEW_MODEL_HIGH;; *) var=REVIEW_MODEL_MEDIUM;; esac
+  model=$(gate_setting "$var") || { echo "route: cannot read the primary checkout's settings"; return 2; }
+  if [ -z "$model" ]; then case "$risk" in low) model=sonnet;; *) model=opus;; esac; fi
+  route_word "$model" || { echo "route: $var='$model' is not a model name (one word, such as opus)"; return 1; }
+  if [ -z "$issues" ]; then echo "route: PR #$n names no issue, so it is routed as medium"
+  elif [ "$(printf '%s\n' "$issues" | awk 'NF' | wc -l | tr -d ' ')" -gt 1 ]; then
+    echo "route: PR #$n is for more than one issue: routed on the highest risk ($risk) and every surface across them"
+  fi
+  map=$(gate_setting REVIEW_LENSES) || { echo "route: cannot read the primary checkout's settings"; return 2; }
+  primary=$(primary_checkout_path "$ROOT")
+  for pair in $map; do
+    surf="${pair%%:*}"; agent="${pair#*:}"
+    if [ "$surf" = "$pair" ] || ! route_word "$surf" || ! route_word "$agent"; then
+      echo "route: REVIEW_LENSES entry '$pair' is not <surface>:<agent>"; return 1
+    fi
+    case "$labels" in *$'\n'"surface:$surf"$'\n'*) ;; *) continue;; esac
+    # A lens that is asked for must run: a missing agent stops the review rather than skip it.
+    [ -f "$primary/.claude/agents/$agent.md" ] \
+      || { echo "route: the $surf lens needs .claude/agents/$agent.md, which is not in $primary"; return 1; }
+    echo "lens $surf: subagent_type $agent"
+    lenses="${lenses:+$lenses,}$surf"
+    record+="$surf $agent"$'\n'
+  done
+  for l in $(printf '%s' "$labels" | awk '/^surface:/ { sub(/^surface:/, ""); if (!seen[$0]++) print }'); do
+    case ",$lenses," in *",$l,"*) ;; *) echo "route: surface:$l has no lens in REVIEW_LENSES, so none runs for it";; esac
+  done
+  # What `checkout` checks the lens files against. No record, no ROUTE line: a review must never
+  # lose track of a lens it was routed to.
+  { mkdir -p "$(dirname "$rec")" && printf '%s' "$record" > "$rec"; } 2>/dev/null \
+    || { echo "route: cannot write the routing record $rec"; return 2; }
+  echo "ROUTE: risk=$risk reviewer=$model lenses=${lenses:-none}"
+}
+# gate_main_user <N> -> the process, other than this one, that is testing main for PR N, or nothing. A number
+# that now belongs to some other program is not one. Where `ps` cannot say, it counts as one.
+gate_main_user() {
+  local rec pid="" cmd
+  rec=$(gate_record_file "main-$1") && [ -f "$rec" ] && read -r pid < "$rec" || true
+  if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [ "$pid" != "$$" ] && kill -0 "$pid" 2>/dev/null; then
+    cmd=$(ps -o command= -p "$pid" 2>/dev/null) || cmd=""
+    case "$cmd" in ""|*review*) echo "$pid";; esac
+  fi
+}
+# gate_main_claim <N> -> makes this process the one that tests main for PR N. The PR's lock does not see to
+# that: sessions on one machine can both reach here, one from `gate` and one from `decide merge`. The file
+# appears whole or not at all (ln), so two that try at once cannot both have it. 1 = another process has it.
+gate_main_claim() {
+  local rec mine i
+  rec=$(gate_record_file "main-$1") || return 1
+  mine="$rec.$$"
+  { mkdir -p "$(dirname "$rec")" && echo "$$" > "$mine"; } 2>/dev/null || { rm -f "$mine"; return 1; }
+  for i in 1 2; do
+    if ln "$mine" "$rec" 2>/dev/null; then rm -f "$mine"; return 0; fi
+    [ -z "$(gate_main_user "$1")" ] || break
+    rm -f "$rec"   # its process has gone
+  done
+  rm -f "$mine"
+  return 1
+}
+# gate_main_clear <N> -> removes what gate_main_passes makes for a PR: worktree, ref and log. Only for its owner.
+gate_main_clear() {
+  local rc=0
+  clear_worktree gate-main "$1" || { rc=1; echo "warning: could not remove all of .claude/worktrees/gate-main-$1; delete that folder by hand" >&2; }
+  git -C "$ROOT" update-ref -d "refs/review/main-$1" 2>/dev/null || true
+  [ -z "${gate_main_log:-}" ] || rm -f "$gate_main_log"
+  return "$rc"
+}
+# gate_main_cleanup <N> -> the same, and gives up the claim. A process that has no claim takes it first, so
+# that what another one is using, or has only just claimed, is left alone.
+gate_main_cleanup() {
+  local rec
+  rec=$(gate_record_file "main-$1") || return 0
+  if [ "$(cat "$rec" 2>/dev/null)" != "$$" ] && ! gate_main_claim "$1"; then
+    echo "note: left gate-main-$1: process $(gate_main_user "$1" | grep . || echo unknown) is testing main in it" >&2; return 0
+  fi
+  gate_main_clear "$1" || true
+  rm -f "$rec"
+}
+# gate_main_passes <N> <setup> <check> -> after PR N failed them: 0 when origin/main passes the same commands, so
+# the PR is to blame. Otherwise 1, with main's log tail printed and the reason in gate_main_why, which starts
+# "main fails here too" or "main was not tested". Sets gate_main_sha. The worktree, ref and files carry the PR's
+# number, so gates for other PRs can run beside it. The caller holds the PR and calls gate_main_cleanup on an interrupt.
+#
+# A PR's own run can leave something behind that makes main fail as well, such as a held port or rows in a
+# shared test database. That cannot be seen from here, so a failure of main clears the PR only probably.
+#
+# Only a failure is remembered (gate_main_memo, for GATE_MAIN_TTL seconds from when it was seen):
+# - A pass is never reused. It shows that this machine worked then, not when this PR failed since, so an
+#   outage in between would be blamed on the PR. It costs one more run, on a PR that is sent back anyway.
+# - A failure may come from a passing network problem, and would excuse a PR that really is broken. That PR
+#   only waits, so ten minutes saves the other PRs of one queue a run each and costs little. Any PR that
+#   passes the gate ends it at once: the machine works again.
+# - It counts only for the same commit of main and the same commands.
+# - That main was not tested is cheap to find again, and is not remembered.
+GATE_MAIN_TTL=600
+gate_main_memo() { local rec; rec=$(gate_record_file main) && [ ! -d "$rec" ] && echo "$rec"; }
+gate_main_passes() {
+  local n="$1" setup="$2" check="$3" ref="refs/review/main-$1" wt memo key now sha="" was="" at="" said="" age pid
+  gate_main_why="" gate_main_sha=""
+  wt="$(worktree_home "$ROOT")/gate-main-$n" || { gate_main_why="main was not tested (no folder for worktrees)"; return 1; }
+  if ! gate_main_claim "$n"; then
+    pid=$(gate_main_user "$n")
+    gate_main_why="main was not tested ($(if [ -n "$pid" ]; then echo "process $pid is testing it for this PR"; else echo "could not write to git's folder"; fi))"; return 1
+  fi
+  # One a killed gate left goes first. A folder that cannot be cleared is no fault of main.
+  if ! gate_main_clear "$n"; then
+    gate_main_cleanup "$n" 2>/dev/null
+    gate_main_why="main was not tested ($wt is left from an earlier run and could not be removed; delete it by hand)"; return 1
+  fi
+  # A ref of its own, and no other: two gates that update origin/main at once can fail on its lock.
+  if ! git -C "$ROOT" fetch -q --no-tags --refmap= origin "+refs/heads/main:$ref" \
+     || ! gate_main_sha=$(git -C "$ROOT" rev-parse -q --verify "$ref^{commit}"); then
+    gate_main_why="main was not tested (it could not be fetched)"; gate_main_cleanup "$n" || true; return 1
+  fi
+  key=$(printf '%s\n%s\n' "$setup" "$check" | git -C "$ROOT" hash-object --stdin) || key=""
+  memo=$(gate_main_memo) || memo=""
+  now=$(date +%s)
+  if [ -n "$key" ] && [ -f "$memo" ]; then
+    read -r sha was at said < "$memo" || true
+    if [ "$sha" = "$gate_main_sha" ] && [ "$was" = "$key" ] && [[ "$at" =~ ^[1-9][0-9]{0,11}$ ]]; then
+      age=$((now - at))
+      if [ "$age" -ge 0 ] && [ "$age" -lt "$GATE_MAIN_TTL" ]; then
+        gate_main_why="main fails here too (${gate_main_sha:0:12}, seen $((age / 60)) minutes ago): $said"
+        gate_main_cleanup "$n" || true; return 1
+      fi
+    fi
+  fi
+  # A full disk stops here, before any check runs: just as little the PR's fault.
+  if ! gate_main_log=$(mktemp) \
+     || ! git -C "$ROOT" worktree add -q --detach "$wt" "$gate_main_sha" >>"$gate_main_log" 2>&1; then
+    gate_main_why="main was not tested (it could not be checked out)"
+  elif said=$(gate_run "$wt" "$gate_main_log" "$setup" "$check"); then
+    gate_main_cleanup "$n" || true; return 0
+  else
+    gate_main_why="main fails here too (${gate_main_sha:0:12}): $said"
+    # Moved into place whole, so a gate reading it at the same time never sees half a line.
+    [ -z "$key" ] || [ -z "$memo" ] \
+      || { printf '%s %s %s %s\n' "$gate_main_sha" "$key" "$(date +%s)" "$said" > "$memo.$n" && mv -f "$memo.$n" "$memo"; } 2>/dev/null \
+      || rm -f "$memo.$n"
+  fi
+  if [ -s "${gate_main_log:-}" ]; then echo "The end of main's log:"; gate_tail "$gate_main_log" | sed 's/^/  /'; fi
+  gate_main_cleanup "$n" || true
+  return 1
+}
+# gate_cleanup -> the EXIT trap `gate` sets once it holds the lock: removes what it made and
+# releases the lock, then exits 2 (no GATE line), so /work moves on and the next pass runs it again.
+gate_cleanup() {
+  local rc=$?
+  gate_cleanup_now
+  [ -n "${gate_quiet:-}" ] || echo "gate: stopped before a result (exit $rc); removed $gate_dir and released the lock. Nothing was posted; the next /work pass gates it again."
+  exit 2
+}
+gate_cleanup_now() {
+  trap - EXIT INT TERM HUP
+  review_teardown "$gate_n" "$gate_dir"
+  lock_release "$gate_n" reviewing || true
+}
+# How a send-back by the gate starts. `stats` tells it from a reviewer's verdict by this, so keep the text.
+GATE_FAILED_TEXT="The script gate failed at"
+# gate_send_back <N> <sha> <why> <setup> <check> <log tail> -> sends the PR back as `decide changes`
+# would, naming main's own commands. 0 only when the comment and label are on the PR (comment_url
+# is set); a second FAIL at the same head posts nothing new, but makes sure of the label. Once something
+# has been decided or a coder has commented since, it is a new round and is posted.
+gate_send_back() {
+  local n="$1" sha="$2" why="$3" setup="$4" check="$5" tail_text="$6" ref iss marker already cmds
+  ref=$(issue_ref_of "$n") || return 1; iss="${ref#* }"
+  marker="<!-- review-decide $n $sha changes -->"
+  already=$(verdict_state "$n" "$sha" changes) || return 1
+  if [ "$already" = last ]; then
+    comment_url="(already sent back at this head)"
+    rest_add_label "$n" changes-requested || return 1
+    return 0
+  fi
+  # The branch chose this text. Our marker comes after it, and it gets none of its own.
+  tail_text="${tail_text//<!--/<! --}"
+  cmds=$(if [ -n "$setup" ]; then printf 'SETUP_CMD: %s\n' "$setup"; fi; printf 'CHECK_CMD: %s' "$check")
+  request_changes "$n" "$iss" "$marker" "$GATE_FAILED_TEXT $sha, so no review was run: $why. The commands come from main's \`.agentic/config.sh\`, not this branch's.
+
+1. **Must fix:** make main's commands pass on this branch. Run them as written, in your worktree: \`scripts/agent setup\` and \`scripts/agent check\` read this branch's own settings, which may differ.
+
+\`\`\`\`
+$cmds
+\`\`\`\`
+
+The end of the log:
+
+\`\`\`\`
+$tail_text
+\`\`\`\`"
+}
+# merge_gate_cleanup -> removes merge_gate's throwaway worktree and clears its traps. The log is
+# kept for the caller, except when an interrupt ends the run.
+merge_gate_cleanup() {
+  trap - EXIT INT TERM HUP
+  clear_worktree merge-gate "$merge_gate_n" || echo "warning: could not remove all of $merge_gate_wt; delete that folder by hand" >&2
+}
+# merge_gate_env <N> <reason> -> what the reviewer does when the merge could not be judged: not the PR's fault.
+merge_gate_env() {
+  echo "Do not send it back for this. Run scripts/review done $1 and return BLOCKED(env: $2)"
+}
+# merge_gate <N> <reviewed sha> -> 0 when the merge may go ahead. A head that contains origin/main needs
+# CHECK_CMD to have passed at it: `gate` recorded that, or it is run here. When the head does not contain
+# origin/main, merges origin/main into it in a throwaway detached worktree (no commit, no push),
+# runs SETUP_CMD and CHECK_CMD there and removes the worktree. A conflict or a failure prints
+# REFUSED and returns 1. When the checks fail on main too, it says so and does not suggest sending the PR
+# back, as `gate` does not (gate_main_passes). Nor does it when it could not test the merge at all. A head
+# tested against an older main can still break main once merged.
+merge_gate() {
+  local n="$1" sha="$2" check setup head base wt log why="" files rec gsha="" gres="" what env=""
+  if [ "$(gate_setting MERGE_GATE)" = no ]; then echo ">> Merge gate: off (MERGE_GATE=no)."; return 0; fi
+  check=$(gate_setting CHECK_CMD) || { echo "REFUSED: merge gate could not read the primary checkout's settings."; return 1; }
+  [ -n "$check" ] || { echo ">> Merge gate: CHECK_CMD is empty; nothing to run."; return 0; }
+  setup=$(gate_setting SETUP_CMD)
+  if ! git -C "$ROOT" fetch -q origin "+refs/heads/main:refs/remotes/origin/main" "+refs/pull/$n/head:refs/review/$n"; then
+    echo "REFUSED: merge gate could not fetch origin/main and PR #$n's head. Nothing was merged."
+    merge_gate_env "$n" "the merge could not be tested (main and the PR could not be fetched)"; return 1
+  fi
+  head=$(git -C "$ROOT" rev-parse "refs/review/$n"); base=$(git -C "$ROOT" rev-parse refs/remotes/origin/main)
+  if [ "$head" != "$sha" ]; then
+    echo "REFUSED: PR #$n's head is now $head, not $sha. Review the new commits first. Nothing was merged."; return 1
+  fi
+  if git -C "$ROOT" merge-base --is-ancestor "$base" "$head"; then
+    rec=$(gate_record_file "$n") && [ -f "$rec" ] && read -r gsha gres _ < "$rec" || true
+    if [ "$gsha" = "$head" ] && [ "$gres" = PASS ]; then
+      echo ">> Merge gate: the head already contains origin/main and passed the checks; no extra check."; return 0
+    fi
+    base="" what="PR #$n at ${head:0:12}"
+  else
+    what="PR #$n merged with origin/main (${base:0:12})"
+  fi
+  wt="$(worktree_home "$ROOT")/merge-gate-$n" || return 1
+  # One left by an interrupted or killed earlier run is removed here, before it is made again.
+  clear_worktree merge-gate "$n" \
+    || { echo "REFUSED: $wt is left from an earlier run and could not be removed. Delete it by hand. Nothing was merged."
+         merge_gate_env "$n" "the merge could not be tested ($wt could not be removed; delete it by hand)"; return 1; }
+  log=$(mktemp) || { echo "REFUSED: merge gate could not make a temporary file. Nothing was merged."
+    merge_gate_env "$n" "the merge could not be tested (no temporary file)"; return 1; }
+  # An interrupt while the checks run still removes the throwaway worktree. Nothing is merged.
+  merge_gate_wt="$wt"; merge_gate_log="$log"; merge_gate_n="$n"
+  trap 'merge_gate_cleanup; gate_main_cleanup "$merge_gate_n"; rm -f "$merge_gate_log"; echo "REFUSED: merge gate interrupted; nothing was merged."; exit 2' EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  if ! git -C "$ROOT" worktree add -q --detach "$wt" "$head" >>"$log" 2>&1; then
+    why="could not make the worktree $wt" env="the merge could not be tested (its worktree could not be made)"
+  elif [ -n "$base" ] && ! git -C "$wt" -c user.name=agentic -c user.email=agentic@localhost merge -q --no-commit --no-ff "$base" >>"$log" 2>&1; then
+    files=$(git -C "$wt" diff --name-only --diff-filter=U 2>/dev/null | tr '\n' ' ')
+    why="merging origin/main into it conflicts in: $files"
+    # Git names the files of every conflict. With none, the merge failed for another reason, such as a full disk.
+    if [ -z "$files" ]; then why="merging origin/main into it failed" env="the merge could not be tested (git could not merge, and named no conflict)"; fi
+  else
+    why=$(gate_run "$wt" "$log" "$setup" "$check") || true
+    if [ -n "$why" ] && ! gate_main_passes "$n" "$setup" "$check"; then why="$why, but $gate_main_why" env="$gate_main_why"; fi
+  fi
+  merge_gate_cleanup
+  if [ -n "$env" ]; then
+    echo "REFUSED: $what: $why. So the PR is probably not to blame. Nothing was merged."
+    gate_tail "$log" | sed 's/^/  /'
+    rm -f "$log"
+    merge_gate_env "$n" "$env"
+    return 1
+  fi
+  if [ -n "$why" ]; then
+    echo "REFUSED: $what: $why. Nothing was merged."
+    gate_tail "$log" | sed 's/^/  /'
+    rm -f "$log"
+    echo "Send it back: scripts/review decide $n changes \"<${base:+merge origin/main into the branch, }fix, push>\""
+    return 1
+  fi
+  rm -f "$log"
+  echo ">> Merge gate: $what passes CHECK_CMD."
+}
+
+# ---- `stats [days]`: what the verdicts on GitHub show ------------------------------------------
+# stats_read <N> -> the trusted comments of PR N as one JSON array in stats_out, at most stats_left calls.
+# 1 = GitHub could not be read; 3 = the calls ran out first, so the PR is not counted at all.
+stats_read() {
+  local page=1 raw all=""
+  while :; do
+    [ "$stats_left" -gt 0 ] || return 3
+    stats_left=$((stats_left - 1))
+    raw=$(rest_get "issues/$1/comments?per_page=100&page=$page") || return 1
+    all+="$raw"$'\n'
+    [ "$(printf '%s' "$raw" | jq 'length')" = 100 ] || break
+    page=$((page + 1))
+  done
+  stats_out=$(printf '%s' "$all" | trust_filter)
+}
+# stats_verdicts <N> <lens names> -> reads trusted comments on stdin and prints one line of JSON: the PR and its
+# verdicts. A verdict is a comment that ends with the marker `decide` writes for this PR. The model is the
+# one in the last reviewer signature. `lenses` is a search of free text: see stats_report.
+stats_verdicts() {
+  jq -c --arg n "$1" --arg lenses "$2" --arg gate "$GATE_FAILED_TEXT" --arg names "$PROJECT_RE" '
+    ($lenses | split(" ") | map(select(length > 0) | split(":"))) as $map
+    | {pr: ($n | tonumber), verdicts: [.[] | (.body // "" | gsub("\r"; "")) as $b
+      | ($b | capture("<!-- review-decide \($n) (?<sha>[^ ]+) (?<kind>merge|changes|ready|owner) -->\\s*$"))
+      + {gate: ($b | startswith("**Review: changes requested.**\n\n\($gate) ")),
+         model: ([$b | split("\n")[] | capture("^— \($names)( [A-Za-z0-9_-]+)? Reviewer(?<m>.*)$").m
+                  | gsub("^\\s+|\\s+$"; "") | if . == "" then "Reviewer, no model named" else . end]
+                 | last // "not signed by a reviewer"),
+         lenses: [$map[] | (.[0] | gsub("\\."; "\\.")) as $l | (.[1] | gsub("\\."; "\\.")) as $a | .[0] as $name
+                  | select($b | test("\\b\($l)\\b\\W{0,4}lens\\b|\\blens\\b\\W{0,4}\($l)\\b|\\b\($a)\\b"; "i")) | $name]}]}'
+}
+# stats_report <lens names> -> reads those lines on stdin and prints the figures.
+stats_report() {
+  jq -rs --arg lenses "$1" '
+    def n($k; $one; $many): "\($k) \(if $k == 1 then $one else $many end)";
+    def pad($w): tostring | . + (" " * ([$w - length, 1] | max));
+    . as $all | map(select(.verdicts | length > 0)) as $prs
+    # One round = one commit sent back, so two change requests on the same commit are one.
+    | [$prs[] | {pr, rounds: ([.verdicts[] | select(.kind == "changes") | .sha] | unique | length),
+                 gate: ([.verdicts[] | select(.gate) | .sha] | unique | length)}] as $r
+    | [$prs[].verdicts[] | select(.gate | not)] as $v
+    | [$v[] | select(.kind == "changes")] as $changes
+    | "PRs counted: \($prs | length) of \($all | length). \(($all | length) - ($prs | length)) had no verdict recorded by scripts/review.",
+      if ($prs | length) == 0 then empty else
+      "",
+      "Rounds (times a PR was sent back, by a reviewer or by the gate)",
+      "  average \(($r | map(.rounds) | add) / ($r | length) * 10 | round / 10), most \($r | max_by(.rounds) | "\(.rounds) (#\(.pr))")",
+      ($r | group_by(.rounds)[] | "  \(n(.[0].rounds; "round"; "rounds")): \(n(length; "PR"; "PRs"))"),
+      "",
+      "Gate failures sent back: \($r | map(.gate) | add), on \(n([$r[] | select(.gate > 0)] | length; "PR"; "PRs"))",
+      "  Passes, and failures that main shared (GATE: ENV), leave nothing on GitHub, so there is no failure rate.",
+      "",
+      "Verdicts by reviewer model, as each verdict is signed (the gate is not a reviewer)",
+      "  \("model" | pad(26))merge  changes  ready  owner",
+      ($v | group_by(.model)[] | . as $g | "  \($g[0].model | pad(26))"
+        + ([["merge", 7], ["changes", 9], ["ready", 7], ["owner", 5]]
+           | map(. as [$k, $w] | [$g[] | select(.kind == $k)] | length | pad($w)) | add | gsub(" +$"; ""))),
+      "",
+      "Lenses: how many findings became must-fix items is not recorded on GitHub, so it is not shown.",
+      ($lenses | split(" ") | map(select(length > 0) | split(":")[0]) | unique[] | . as $l
+        | "  text search only: \([$changes[] | select(.lenses | index($l))] | length) of \(n($changes | length; "change request"; "change requests")) by reviewers mention the \($l) lens") end'
+}
+# stats <days> -> PRs merged into main in the period, newest first, then the comments of each. Nothing is
+# printed from a half-finished read: a failed call ends it, and when the calls run out the period is
+# shortened to the PRs that were read whole.
+stats() {
+  local days="$1" since until="" page=1 raw prs="" done_prs="" n at lenses rc cut="" stats_left stats_out="" last total=0 pairs pair
+  [[ "$days" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$days" -le 365 ] \
+    || { echo "stats: days must be a whole number from 1 to 365, got '$days'" >&2; return 1; }
+  [[ "${STATS_MAX_CALLS:=200}" =~ ^[1-9][0-9]{0,3}$ ]] \
+    || { echo "stats: STATS_MAX_CALLS must be a whole number from 1 to 9999, got '$STATS_MAX_CALLS'" >&2; return 1; }
+  stats_left="$STATS_MAX_CALLS"
+  raw=$(gate_setting REVIEW_LENSES) || { echo "stats: cannot read the primary checkout's settings" >&2; return 2; }
+  read -r -a pairs <<< "${raw//$'\n'/ }"
+  lenses=""
+  for pair in ${pairs[@]+"${pairs[@]}"}; do
+    if [ "${pair#*:}" != "$pair" ] && route_word "${pair%%:*}" && route_word "${pair#*:}"; then lenses+="$pair "
+    else echo "stats: REVIEW_LENSES entry '$pair' is not <surface>:<agent>, so it is left out" >&2; fi
+  done
+  since=$(jq -nr --argjson d "$days" 'now - $d * 86400 | floor | todate') || return 2
+  # Newest change first. Merging is a change, so once a page ends before the period, no later page has a PR
+  # that merged in it.
+  while :; do
+    if [ "$stats_left" -le 0 ]; then
+      echo "stats: STATS_MAX_CALLS=$STATS_MAX_CALLS GitHub reads were used up while the closed pull requests were listed. Raise it, or ask for fewer days." >&2; return 2
+    fi
+    stats_left=$((stats_left - 1))
+    raw=$(rest_get "pulls?state=closed&base=main&sort=updated&direction=desc&per_page=100&page=$page") \
+      && prs+=$(printf '%s' "$raw" | jq -r --arg s "$since" '.[] | select((.merged_at // "") >= $s) | "\(.merged_at) \(.number)"')$'\n' \
+      && last=$(printf '%s' "$raw" | jq -r --arg s "$since" 'if length < 100 or .[-1].updated_at < $s then "" else .[-1].updated_at end') \
+      || { echo "stats: could not read the merged pull requests" >&2; return 2; }
+    [ -n "$last" ] || break
+    page=$((page + 1))
+  done
+  # A PR changed while the pages were read can be on two of them.
+  prs=$(printf '%s' "$prs" | awk 'NF && !seen[$2]++' | LC_ALL=C sort -r)
+  while read -r at n; do
+    [ -n "$n" ] || continue
+    rc=0; stats_read "$n" || rc=$?
+    if [ "$rc" = 3 ]; then cut="${until:-none}"; break; fi
+    [ "$rc" = 0 ] || { echo "stats: could not read the comments on PR #$n" >&2; return 2; }
+    done_prs+=$(printf '%s' "$stats_out" | stats_verdicts "$n" "$lenses")$'\n' || return 2
+    until="$at"; total=$((total + 1))
+  done <<< "$prs"
+  if [ "$cut" = none ]; then
+    echo "stats: STATS_MAX_CALLS=$STATS_MAX_CALLS GitHub reads were used up before one PR was read whole. Raise it." >&2; return 2
+  fi
+  echo "PRs merged into main in the last $(if [ "$days" = 1 ]; then echo day; else echo "$days days"; fi), since ${since%T*}"
+  [ -z "$cut" ] || echo "CUT SHORT: the limit of $STATS_MAX_CALLS GitHub reads (STATS_MAX_CALLS) was reached. The figures cover only PRs merged since $cut."
+  if [ "$total" = 0 ]; then echo "No PR was merged in this period."; return 0; fi
+  printf '%s' "$done_prs" | stats_report "$lenses"
+}
+
+case "${1:-}" in
+  stats)
+    [ $# -le 2 ] || { echo "usage: scripts/review stats [days]" >&2; exit 1; }
+    rc=0; stats "${2-30}" || rc=$?
+    exit "$rc"
+    ;;
+  queue)
+    open_items=$(rest_get "issues?state=open&per_page=100" --paginate \
+      -q '.[] | [(if .pull_request == null then "issue" else "pr" end), (.number|tostring), ([.labels[]?.name] | join(","))] | @tsv')
+    open_numbers=$(printf '%s\n' "$open_items" | cut -f2 | tr '\n' ' ')
+    # A here-string, not a pipe: grep -q would close it early and fail the line under pipefail.
+    if grep -qE "[,	]($OLD_NEEDS_OWNER|$OLD_OWNER_ONLY)(,|\$)" <<< "$open_items"; then
+      echo "NOTE for the owner: some issues or PRs still have the old labels $OLD_NEEDS_OWNER or $OLD_OWNER_ONLY. They are read correctly here. Run bootstrap.py from the framework's folder to rename them, once every machine is upgraded." >&2
+    fi
+    unset_rc=0; checks_unset || unset_rc=$?
+    case "$unset_rc" in
+      0) echo "NOTE for the owner: CHECK_CMD is empty in .agentic/config.sh, so nothing is run before a review or a merge, and pull requests merge on review alone. Set it to this project's quick checks." >&2;;
+      2) echo "note: could not read CHECK_CMD from the primary checkout's .agentic/config.sh" >&2;;
+    esac
+    rest_get "pulls?state=open&per_page=100" --paginate \
+      -q '.[] | select(.draft|not) | [.created_at, (.number|tostring), .title, ([.labels[].name]|join(",")), .head.ref,
+           ([(.body // "") | capture("Agent: (?<a>[^\n]+)") | .a][0] // "?"),
+           ([(.body // "") | capture("(Fixes|Closes|Resolves|Refs) #(?<i>[0-9]+)") | .i][0] // ""),
+           ((.auto_merge != null)|tostring)] | join("")' \
+    | sort | { required="" required_rc=""; while IFS="$US" read -r created n title labels branch agent iss auto_merge; do
+        # commits/comments are only fetched for PRs already labelled changes-requested,
+        # where we need them to tell "pushed since review" from "still waiting on author".
+        # Every other PR (the common case) needs zero extra REST calls to mark as ready.
+        last_commit="-"; last_review=""; said=""
+        if [[ "$labels" == *changes-requested* ]]; then
+          last_commit=$(rest_get "pulls/$n/commits" -q '(.[-1].commit.committer.date // .[-1].commit.author.date) // "-"')
+          said=$(trusted_comments "$n")
+          last_review=$(printf '%s' "$said" \
+            | jq -r --arg sigre "$REVIEWER_SIG_RE" '([.[] | select(.body | test($sigre))] | last | .created_at) // ""')
+        fi
+        owner_after=0
+        if waits_for_owner "$labels"; then
+          label_time=$(rest_get "issues/$n/events" -q '[.[] | select(.event=="labeled" and (.label.name=="needs-owner" or .label.name=="'"$OLD_NEEDS_OWNER"'"))][-1].created_at // ""')
+          [ -n "$said" ] || said=$(trusted_comments "$n")
+          owner_after=$(printf '%s' "$said" \
+            | jq -r --arg t "$label_time" '[.[] | select(.created_at > $t) | select(.body | test("— '"$PROJECT_RE"' ") | not)] | length')
+        fi
+        # A locked PR costs one events read to age the lock; a stale one shows its real state
+        # with a note, so the orchestrator spawns a worker that takes the lock over.
+        lock_note=""; lock_stale=0
+        lock=$(printf '%s\n' "$labels" | tr ',' '\n' | { grep -E '^(reviewing|fixing):' || true; } | awk 'NR==1')
+        if [ -n "$lock" ]; then
+          age=$(lock_age_hours "$n" "$lock")
+          if lock_is_stale "$age"; then lock_stale=1; lock_note="  (stale $lock ${age}h; a worker may take it over)"; fi
+        fi
+        # Only PRs with auto-merge on pay for this: one read for the required check
+        # names per queue, then the PR, its check runs and its status. An unreadable answer keeps
+        # the auto-merge mark and says so; it never sends a coder to a PR that may be fine.
+        stuck=0; stuck_note=""
+        if [ "$auto_merge" = true ] && { [ -z "$lock" ] || [ "$lock_stale" = 1 ]; }; then
+          if [ -z "$required_rc" ]; then required_rc=0; required=$(required_checks 2>/dev/null) || required_rc=1; fi
+          stuck_rc=2
+          if [ "$required_rc" = 0 ]; then stuck_rc=0; reason=$(merge_stuck_reason "$n" "$required") || stuck_rc=$?; fi
+          case "$stuck_rc" in
+            0) stuck=1; stuck_note="  (cannot merge: $reason)";;
+            2) stuck_note="  (could not read whether it can still merge)";;
+          esac
+        fi
+        mark=$(mark_for "$labels" "$last_commit" "$last_review" "$owner_after" "$lock_stale" "$auto_merge" "$stuck")
+        # The round, for a PR whose comments were read above or that is stuck: the next fix round's number.
+        round_note=""
+        if [ "$mark" = merge-stuck ] && [ -z "$said" ]; then said=$(trusted_comments "$n" 2>/dev/null) || said=""; fi
+        if [ -n "$said" ]; then
+          round=$(printf '%s' "$said" | pr_rounds "$n")
+          if [ "$mark" = waiting-author ] && ! round_free "$round"; then round_note="  (round ${round%% *}: no more until the owner decides)"
+          elif [ "${round%% *}" -gt 0 ]; then round_note="  (round ${round%% *})"; fi
+        fi
+        # What cannot be read keeps the mark and says so: the work is done, and the reviewer checks it again.
+        deps_said="" deps_note=""
+        if [ -n "$iss" ]; then
+          if deps=$(rest_get "issues/$iss" 2>/dev/null) && deps_open "$iss" "$deps" "$open_numbers" "$n"; then
+            if [ -n "$deps_said" ]; then mark="blocked: $deps_said"; fi
+          else
+            deps_note="  (check what #$iss depends on: ${deps_said:-it could not be read})"
+          fi
+        fi
+        printf '#%-4s %-16s %-10s issue:#%-4s %-28s %s%s%s%s%s\n' "$n" "$mark" "${created:0:10}" "${iss:-?}" "$agent" "$title" "$round_note" "$lock_note" "$stuck_note" "$deps_note"
+      done; }
+    ;;
+  stuck)
+    n="${2:?PR number}"
+    required=$(required_checks) || { echo "could not read the required checks for main" >&2; exit 2; }
+    rc=0; merge_stuck_reason "$n" "$required" || rc=$?
+    [ "$rc" = 2 ] && echo "could not read whether PR #$n can merge" >&2
+    exit "$rc"
+    ;;
+  claims) claims_list;;
+  unclaim) shift; unclaim "$@";;
+  who)
+    who "${2:?PR number}"
+    ;;
+  claim)
+    lock_take "${2:?PR number}" reviewing
+    ;;
+  release)
+    lock_release "${2:?PR number}" reviewing; echo "released reviewing lock on PR #$2"
+    ;;
+  checkout)
+    n="${2:?PR number}"; [[ "$n" =~ ^[0-9]+$ ]] || { echo "checkout: PR number must be numeric, got '$n'"; exit 1; }
+    # Inside the project, under the primary checkout, even when this runs from another worktree.
+    dir=$(worktree_path "review-$n" "$ROOT") || exit 1   # names an older sibling folder, if one is still there
+    rec=$(gate_record_file "$n") || rec=""
+    if [ -e "$dir" ] && [ -n "$rec" ] && [ -f "$rec" ]; then
+      # `gate` made this worktree and kept the lock. lock_take refuses unless this is the
+      # session that ran it (or its lock is stale), so another session never adopts it.
+      lock_take "$n" reviewing || exit 1
+      who "$n"
+      read -r gsha gres _ < "$rec" || true
+      review_fetch "$n"
+      head=$(git -C "$ROOT" rev-parse "refs/review/$n")
+      if [ "${gres:-}" != RUNNING ] && [ "$head" = "${gsha:-}" ] \
+         && [ "$(git -C "$dir" rev-parse HEAD 2>/dev/null)" = "$gsha" ]; then
+        # From now on this is a reviewer's worktree: a later `gate` refuses it instead of redoing it.
+        printf '%s %s ADOPTED\n' "$gsha" "$gres" > "$rec"
+        if [ "${gres:-}" = PASS ]; then
+          echo "Gate: passed at $gsha (SETUP_CMD and CHECK_CMD from main's settings). Do not run CHECK_CMD again."
+        else
+          echo "Gate: nothing configured at $gsha (CHECK_CMD is empty). Not a pass: run the checks yourself."
+        fi
+        weakened_report "$dir"
+        lens_report "$n" "$gsha"
+      else
+        # A commit arrived after the gate ran: its result says nothing about this head.
+        rm -f "$rec" "$rec.log"
+        git -C "$dir" checkout -q --detach "$head" \
+          || { echo "cannot move $dir to the new head $head; run: scripts/review done $n, then checkout again"; exit 1; }
+        if [ "${gres:-}" = RUNNING ]; then
+          echo "Gate: the gate here never finished, so nothing was checked at $head. Run the checks yourself."
+        else
+          echo "Gate: the result recorded for ${gsha:-?} does not cover the head $head. Run the checks yourself."
+        fi
+        weakened_report "$dir"
+        lens_report "$n" "$head"
+      fi
+      echo "$dir"
+      exit 0
+    fi
+    [ -e "$dir" ] && { echo "$dir exists; run: scripts/review done $n"; exit 1; }
+    [ -n "$rec" ] && rm -f "$rec" "$rec.log"   # a record whose worktree has gone covers nothing
+    # The lock comes first: a refusal here means another machine's reviewer already has the
+    # PR, and the caller returns BLOCKED(lock) instead of reviewing it a second time.
+    lock_take "$n" reviewing || exit 1
+    who "$n"
+    review_fetch "$n"
+    git -C "$ROOT" worktree add --detach "$dir" "refs/review/$n"
+    hooks_on "$dir"
+    weakened_report "$dir"
+    lens_report "$n" "$(git -C "$dir" rev-parse HEAD)"
+    echo "$dir"
+    ;;
+  route)
+    n="${2:?PR number}"; [[ "$n" =~ ^[0-9]+$ ]] || { echo "route: PR number must be numeric, got '$n'"; exit 1; }
+    rc=0; route_pr "$n" || rc=$?
+    exit "$rc"
+    ;;
+  lens-file)
+    # Read-only towards everything the review shares: no lock, no gate record, no worktree change.
+    n="${2:?PR number}"; lens="${3:?lens name}"
+    [[ "$n" =~ ^[0-9]+$ ]] || { echo "lens-file: PR number must be numeric, got '$n'"; exit 1; }
+    route_word "$lens" || { echo "lens-file: lens name must be one word, got '$lens'"; exit 1; }
+    dir=$(worktree_path "review-$n" "$ROOT") || exit 1
+    # The head the lens reads: the gate's review worktree, else the PR ref the gate fetched.
+    if [ -d "$dir" ] && sha=$(git -C "$dir" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null); then :
+    elif sha=$(git -C "$ROOT" rev-parse -q --verify "refs/review/$n^{commit}" 2>/dev/null); then :
+    else
+      review_fetch "$n" || { echo "lens-file: could not fetch PR #$n"; exit 2; }
+      sha=$(git -C "$ROOT" rev-parse "refs/review/$n")
+    fi
+    d=$(lens_dir "$n") && mkdir -p "$d" || { echo "lens-file: cannot make the lens folder"; exit 2; }
+    echo "$d/$sha-$lens.md"
+    ;;
+  gate)
+    n="${2:?PR number}"; [[ "$n" =~ ^[0-9]+$ ]] || { echo "gate: PR number must be numeric, got '$n'"; exit 2; }
+    dir=$(worktree_path "review-$n" "$ROOT") || exit 2
+    rec=$(gate_record_file "$n") || { echo "gate: cannot find git's common dir"; exit 2; }
+    redo=0
+    if [ -e "$dir" ]; then
+      # Only a worktree an earlier gate left behind is redone: it has a record no `checkout` has
+      # adopted (a PASS or NONE whose reviewer was never spawned, or a gate that was killed).
+      # Anything else is a reviewer's checkout, which may be in use.
+      adopted=""; [ -f "$rec" ] && read -r _ _ adopted < "$rec" || true
+      if [ ! -f "$rec" ] || [ "${adopted:-}" = ADOPTED ]; then
+        echo "$dir exists (a reviewer's checkout); run: scripts/review done $n"; exit 2
+      fi
+      redo=1
+    fi
+    # LOCKED (another machine, or a live session on this one) refuses here, before anything is
+    # touched. A stale lock is taken over, so a gate left by a session that ended is redone.
+    lock_take "$n" reviewing || exit 2
+    # From here on, every exit but PASS or NONE goes through gate_cleanup: worktree, ref, record
+    # and lock are removed, so nothing is left that the next /work pass would refuse.
+    gate_n="$n"; gate_dir="$dir"; gate_quiet=""
+    trap gate_cleanup EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    if [ "$redo" = 1 ]; then echo "gate: redoing the unfinished gate left in $dir"; review_teardown "$n" "$dir"; fi
+    # The record exists before the worktree does, so even a gate killed outright (SIGKILL) leaves
+    # a worktree the next gate recognises as its own and redoes.
+    mkdir -p "$(dirname "$rec")" && printf -- '- RUNNING\n' > "$rec" \
+      && check=$(gate_setting CHECK_CMD) && setup=$(gate_setting SETUP_CMD) \
+      && review_fetch "$n" && git -C "$ROOT" worktree add -q --detach "$dir" "refs/review/$n" \
+      || { echo "gate: could not prepare $dir"; exit 2; }
+    hooks_on "$dir"
+    sha=$(git -C "$dir" rev-parse HEAD)
+    rm -f "$rec.log"
+    if [ -z "$check" ]; then
+      printf '%s NONE\n' "$sha" > "$rec"
+      trap - EXIT INT TERM HUP
+      echo "Gate: nothing configured (CHECK_CMD is empty in the primary checkout's .agentic/config.sh); nothing was checked at $sha."
+      echo "$dir"
+      echo "GATE: NONE"
+      exit 0
+    fi
+    if why=$(gate_run "$dir" "$rec.log" "$setup" "$check"); then
+      printf '%s PASS\n' "$sha" > "$rec"
+      if memo=$(gate_main_memo); then rm -f "$memo"; fi   # the machine works: see gate_main_passes
+      trap - EXIT INT TERM HUP
+      echo "Gate: passed at $sha (log: $rec.log)"
+      echo "$dir"
+      echo "GATE: PASS"
+      exit 0
+    fi
+    tail_text=$(gate_tail "$rec.log")
+    # Would main fail as well? Then the PR is probably not to blame, and a coder could not fix it on the branch.
+    if ! gate_main_passes "$n" "$setup" "$check"; then
+      gate_quiet=1; gate_cleanup_now
+      # For a PR that is meant to repair main, this is what it still has to fix.
+      echo "The end of the PR's own log:"; printf '%s\n' "$tail_text" | sed 's/^/  /'
+      echo "Gate: $why at $sha, but $gate_main_why. So the PR is probably not to blame: main itself, this machine or its network may be broken, or the PR's run left something behind that main's run met, such as a held port. Nothing was posted; the PR is as it was."
+      echo "GATE: ENV"
+      exit 2
+    fi
+    why="$why; main (${gate_main_sha:0:12}) passes the same commands"
+    if gate_send_back "$n" "$sha" "$why" "$setup" "$check" "$tail_text"; then
+      gate_quiet=1; gate_cleanup_now
+      echo "Gate: $why at $sha; sent back with the end of the log. Comment: $comment_url"
+      echo "GATE: FAIL"
+      exit 1
+    fi
+    gate_quiet=1; gate_cleanup_now
+    echo "Gate: $why at $sha, but the PR could not be sent back: a GitHub call failed (see above). Removed $dir and released the lock; the next /work pass gates it again."
+    exit 2
+    ;;
+  done)
+    # Release the lock first: a different session on this machine holding it refuses
+    # here, before anything is torn down, so a second reviewer session can never silently
+    # delete the first session's still-in-use worktree out from under it.
+    n="${2:?PR number}"; [[ "$n" =~ ^[0-9]+$ ]] || { echo "done: PR number must be numeric, got '$n'"; exit 1; }
+    dir=$(worktree_path "review-$n" "$ROOT") || exit 1
+    lock_release "$n" reviewing || exit 1
+    review_teardown "$n" "$dir"
+    [ ! -e "$dir" ] || { echo "$dir is still there; the lock is released"; exit 1; }
+    echo "removed $dir"
+    ;;
+  decide)
+    warn_stale_tooling "$ROOT"
+    n="${2:?PR number}"; kind="${3:?merge|changes|ready|owner|decided}"
+    msg=$(read_body "${4:?message, @file or -}") || exit 1
+    ref=$(issue_ref_of "$n"); iss="${ref#* }"
+    # partial=1 for a `Refs #N` PR: merging it must not be reported as closing the issue.
+    partial=0; [ "${ref%% *}" = Refs ] && partial=1
+    author=$(agent_of "$n")
+    # Idempotency: a verdict comment for this exact head SHA and kind already exists
+    # means a previous call already did the work (comment posted, merge run if that was the
+    # verdict) and either this is a legitimate re-run or the caller is guessing because the
+    # first call gave no visible sign of finishing. Either way, doing nothing and saying so is
+    # safe; a failed merge attempt (no marker posted, see below) is not treated as decided, so
+    # a retry after fixing the failure reason still goes through.
+    sha=$(rest_get "pulls/$n" -q .head.sha)
+    marker="<!-- review-decide $n $sha $kind -->"
+    already=$(verdict_state "$n" "$sha" "$kind")
+    # Once something newer was decided, or the coder commented on a send-back, the owner's next answer
+    # and the next send-back are new, even at the same commit: the coder may have pushed nothing. Both count for the limit of fix rounds (pr_rounds, lib/trust.sh).
+    case "$kind/$already" in decided/past|changes/past) already=none;; esac
+    if [ "$already" != none ]; then
+      # The comment is posted before the labels, so a call that failed in between is finished here.
+      # Not once something newer was decided: that would ask the owner a question they have answered.
+      if [ "$already" = last ]; then verdict_labels "$n" "$iss" "$kind"; fi
+      echo ">> Already decided '$kind' on PR #$n at head $sha -- a matching comment already exists; nothing posted again."
+      [ "${KEEP_LOCK:-}" = 1 ] || lock_release "$n" reviewing || true
+      exit 0
+    fi
+    case "$kind" in merge|changes|ready) verdict_covers_head "$n" "$sha" || exit 1;; esac
+    body_with_marker() { printf '%s\n\n%s' "$(sign "$1")" "$marker"; }
+    echo ">> Decision '$kind' on PR #$n — work by ${author:-unknown}${iss:+, issue #$iss}$([ "$partial" = 1 ] && echo ' (part of; stays open)')"
+    case "$kind" in
+      merge)
+        [ "$author" = "$AGENT_NAME" ] && { echo "REFUSED: cannot merge own PR #$n"; exit 1; }
+        # The real merge gate: refuse on a product failure of Unit tests / Lint.
+        # CI_GATE_OVERRIDE=1 skips it for a PR the owner has explicitly cleared.
+        if [ "${CI_GATE_OVERRIDE:-}" != 1 ]; then
+          ci_gate "$(rest_get "pulls/$n" -q .head.sha)" || { echo "Fix the failure, or if the owner clears it: CI_GATE_OVERRIDE=1 scripts/review decide $n merge ..."; exit 1; }
+          checks_finished "$sha" || exit 1
+        fi
+        # A path under PROTECTED_EXCEPT_NEW_RE (say, golden files) is protected only when an existing
+        # file changes: that can hide a regression, and a new file cannot.
+        protected=$(rest_pr_files "$n" | PROTECTED_RE="$PROTECTED_RE" PROTECTED_EXCEPT_NEW_RE="$PROTECTED_EXCEPT_NEW_RE" awk -F'\t' '
+          BEGIN { re = ENVIRON["PROTECTED_RE"]; new = ENVIRON["PROTECTED_EXCEPT_NEW_RE"] }
+          re != "" && $2 ~ re {
+            if (new != "" && $2 ~ new && $1 == "added") next
+            print $2
+          }')
+        if [ -n "$protected" ]; then
+          owner_decision_gate "$n" "$sha" "$protected" || exit 1
+        fi
+        # The head was tested against the main it was built on; main may have moved since.
+        merge_gate "$n" "$sha" || exit 1
+        # Called directly rather than through `run`: we need the merge's captured
+        # stdout/stderr (merge_out) to report the failure, which `run` does not return.
+        # rest_merge_pr handles its own DRY_RUN echo.
+        branch=$(rest_get "pulls/$n" -q .head.ref)
+        # Auto-merge: with the `main` ruleset requiring checks, a PR whose required
+        # checks are still pending cannot merge yet. When the repo allows auto-merge, hand the
+        # merge to GitHub (`gh pr merge --auto --merge --match-head-commit <reviewed sha>`)
+        # instead of failing; GitHub merges it when the checks pass, nobody polls. Repo setting
+        # off -> unchanged direct merge. A red head never gets auto-merge (below).
+        auto_ok=0; auto_merge_allowed && auto_ok=1
+        mode=direct
+        if [ "$auto_ok" = 1 ] && [ "$(rest_get "pulls/$n" -q '.mergeable_state // ""' 2>/dev/null)" = blocked ]; then
+          mode=auto
+        fi
+        merge_out="" merge_status=0
+        if [ "$mode" = direct ]; then
+          if [ "${DRY_RUN:-}" = 1 ]; then
+            rest_merge_pr "$n" "$branch" "$sha"
+          else
+            merge_out=$(rest_merge_pr "$n" "$branch" "$sha" 2>&1) || merge_status=$?
+          fi
+          # Refused only because required checks have not passed yet (GitHub's 405 under a
+          # ruleset, e.g. 'Required status check "required" is expected'): fall back to
+          # auto-merge. Any other failure (conflict, base modified) keeps the failure path.
+          if [ "$merge_status" -ne 0 ] && [ "$auto_ok" = 1 ] && printf '%s' "$merge_out" | grep -iE "$CHECKS_PENDING_RE" >/dev/null; then
+            echo ">> Direct merge refused while required checks are pending; enabling auto-merge instead."
+            mode=auto merge_out="" merge_status=0
+          fi
+        fi
+        # A red head is not "pending": GitHub reports `blocked` for a failed required
+        # check too. Only enable auto-merge when nothing has failed; a red head, or a head whose
+        # checks cannot be read, takes the failure path (no marker, no MERGED verdict).
+        if [ "$mode" = auto ]; then
+          red_rc=0; red_out=$(head_red "$sha" "$(rest_get "pulls/$n" -q .user.login 2>/dev/null)") || red_rc=$?
+          if [ "$red_rc" = 0 ]; then
+            merge_status=1 merge_out="Not enabling auto-merge: head $sha has failed checks:
+$red_out"
+          elif [ "$red_rc" != 1 ]; then
+            merge_status=1 merge_out="Not enabling auto-merge: cannot tell whether head $sha is red ($red_out). Failing safe; re-run decide once the checks can be read."
+          fi
+        fi
+        if [ "$mode" = auto ] && [ "$merge_status" -eq 0 ]; then
+          if [ "${DRY_RUN:-}" = 1 ]; then
+            enable_auto_merge "$n" "$sha"
+          else
+            merge_out=$(enable_auto_merge "$n" "$sha" 2>&1) || merge_status=$?
+          fi
+        fi
+        if [ "$mode" = auto ] && [ "$merge_status" -eq 0 ]; then
+          comment_url=$(rest_comment_url "$n" "$(body_with_marker "**Review: merge (auto-merge enabled).** GitHub merges this PR when the required checks pass.
+
+$msg")")
+          rest_remove_label "$n" changes-requested
+          [ -n "$iss" ] && rest_remove_label "$iss" claimed
+          if [ "$partial" = 1 ]; then issue_note=" (part of #$iss; issue stays open)"; else issue_note="${iss:+ (closes #$iss on merge)}"; fi
+          handoff_note "$(sign "$(date -u +'%Y-%m-%d %H:%M UTC') — Auto-merge enabled on PR #$n$issue_note; it merges when the required checks pass: $msg")"
+          echo "OK: decide merge on PR #$n done. Merge: auto-merge enabled; GitHub merges it when the required checks pass (not merged yet; the head branch is removed by the repo's auto-delete setting, if on)$issue_note. Comment: $comment_url"
+        elif [ "$merge_status" -eq 0 ]; then
+          comment_url=$(rest_comment_url "$n" "$(body_with_marker "**Review: merge.**
+
+$msg")")
+          # A merged PR is done being reviewed, whether or not it went through a fix round;
+          # a stale changes-requested label left on a closed PR is harmless to the queue
+          # (`scripts/agent mine` only lists open PRs) but misleads anyone reading label
+          # history later. Tolerates the label already being absent.
+          rest_remove_label "$n" changes-requested
+          # The claim is released for a partial too: the author's session is over, and the
+          # still-open issue must be claimable for the remaining work. No extra comment on
+          # the issue (#101 call budget): GitHub already cross-links it from "Refs #N".
+          [ -n "$iss" ] && rest_remove_label "$iss" claimed
+          if [ "$partial" = 1 ]; then issue_note=" (part of #$iss; issue stays open)"; else issue_note="${iss:+ (closes #$iss)}"; fi
+          handoff_note "$(sign "$(date -u +'%Y-%m-%d %H:%M UTC') — Merged PR #$n$issue_note: $msg")"
+          echo "OK: decide merge on PR #$n done. Merge: succeeded (branch $branch deleted)$issue_note. Comment: $comment_url"
+        else
+          echo "$merge_out" >&2
+          # No marker here: a failed merge attempt must not count as "decided", so a
+          # retry after the failure is fixed is still allowed to go through.
+          comment_url=$(rest_comment_url "$n" "$(sign "**Review: merge attempted but failed.**
+
+\`\`\`
+$merge_out
+\`\`\`
+
+$msg")")
+          echo "FAILED: decide merge on PR #$n -- merge did not go through. Comment: $comment_url" >&2
+          exit 1
+        fi
+        ;;
+      changes)
+        request_changes "$n" "$iss" "$marker" "$msg"
+        echo "OK: decide changes on PR #$n done. Comment: $comment_url"
+        ;;
+      owner|ready)
+        headline="decision needed from the owner."
+        if [ "$kind" = ready ]; then
+          [ "$author" = "$AGENT_NAME" ] && { echo "REFUSED: cannot pass own PR #$n"; exit 1; }
+          headline="ready to merge, needs the owner's OK."
+        fi
+        comment_url=$(rest_comment_url "$n" "$(body_with_marker "**Review: $headline**
+
+$msg")")
+        verdict_labels "$n" "$iss" "$kind"
+        echo "OK: decide $kind on PR #$n done. Comment: $comment_url"
+        ;;
+      decided)
+        comment_url=$(rest_comment_url "$n" "$(body_with_marker "**Owner decided:** $msg")")
+        owner_label_off "$n"
+        if [ -n "$iss" ]; then rest_comment "$iss" "$(sign "Decision on PR #$n — Owner decided: $msg")"; owner_label_off "$iss"; fi
+        echo "OK: decide decided on PR #$n done. Comment: $comment_url"
+        ;;
+      *) echo "kind must be merge|changes|ready|owner|decided"; exit 1;;
+    esac
+    # A verdict ends the review: drop the lock so the next actor (fix coder, re-reviewer,
+    # The owner) is not told the PR is still being reviewed. `decided` is the owner's answer being
+    # recorded, usually by an orchestrator that never held the lock; the release is a no-op then.
+    # `|| true`: the verdict itself is already posted by this point, so a same-machine
+    # session mismatch here is only a warning (printed by lock_release), not a reason to make
+    # `decide` look like it failed and risk a caller retrying the content-creating call above.
+    [ "${KEEP_LOCK:-}" = 1 ] || lock_release "$n" reviewing || true
+    ;;
+  owner-merge)
+    # The owner's click is what this records, so an agent may not run it. Agents use `decide`.
+    [ -z "${CLAUDECODE:-}" ] || { echo "OWNER-MERGE: refused: only the board's helper runs this, never an agent"; exit 1; }
+    [[ "${2:-}" =~ ^[1-9][0-9]*$ && "${3:-}" = --head && "${4:-}" =~ ^[0-9a-f]{40}$ ]] \
+      || { echo "usage: scripts/review owner-merge <N> --head <full commit>" >&2; exit 2; }
+    export AGENT_NAME="${PROJECT_NAMES%% *} ${OWNER_MACHINE:-$(machine_of "$AGENT_NAME")} Owner"
+    owner_merge "$2" "$4"
+    ;;
+  _mark) shift; mark_for "$@";;   # test hook
+  _lock) shift; lock_take "$@";;  # test hook: lock_take <N> <kind>
+  _holder) shift; lock_holder_from_labels "$@";;  # test hook: lock_holder_from_labels <kind> <labels>
+  _sig) shift; printf '%s' "${1:-}" | grep -E "$REVIEWER_SIG_RE" >/dev/null && echo match || echo nomatch;;   # test hook: does a PR-comment body carry a reviewer signature?
+  *) awk '/^set -euo/{exit} NR>1' "$0"; exit 1;;
+esac
