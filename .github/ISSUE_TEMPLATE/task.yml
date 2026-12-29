@@ -1,0 +1,20 @@
+name: Task
+description: A unit of work an agent can pick up cold.
+labels: ["needs-spec"]
+body:
+  - type: textarea
+    attributes: { label: Context, description: Why this exists. Link the design doc or decision. }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Scope, description: "What to build, concretely." }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Out of scope }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Acceptance tests, description: Which tests must exist and pass. }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: Files touched, description: "Expected paths, so agents working at once can avoid each other." }
+  - type: textarea
+    attributes: { label: Dependencies, description: "Issues that must be merged first, one per line as: - title (#12)" }

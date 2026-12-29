@@ -1,0 +1,4 @@
+.env.agent
+.agent-scratch/
+.claude/worktrees/
+*.agentic-new

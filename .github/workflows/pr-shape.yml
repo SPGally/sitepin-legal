@@ -1,0 +1,31 @@
+name: PR shape
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-shape-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # A bot cannot write the Agent and Handoff lines.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Conventional title
+        env: { TITLE: "${{ github.event.pull_request.title }}" }
+        run: |
+          printf '%s\n' "$TITLE" | grep -Eq '^(feat|fix|docs|chore|refactor|test|ci|perf|build)(\([a-z0-9._-]+\))?!?: .+' \
+            || { echo "::error::PR title must be a conventional commit, e.g. 'feat(core): add export (#23)'"; exit 1; }
+      - name: Body has Agent, Fixes and Handoff
+        env:
+          BODY: "${{ github.event.pull_request.body }}"
+          AGENT_NAME: "SitePinLegal CI Check"
+        run: printf '%s' "$BODY" | scripts/agent check-body -

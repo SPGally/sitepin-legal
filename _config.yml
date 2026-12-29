@@ -1,0 +1,2 @@
+# GitHub Pages serves main. These are for the agents, not for the website.
+exclude: [CLAUDE.md, docs, scripts]

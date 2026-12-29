@@ -1,0 +1,558 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent board</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1c211e;--soft:#5d665f;--line:#d9ddd6;--track:#e2e6df;--fill:#257de0;--live:#0b7a4b;--livebg:#e3f3ea;--warn:#8a4e00;--warnbg:#fbeed8;--bad:#b3261e;--you:#5b3fd0;--youbg:#efecfb;--yout:#fff;
+--m0:#257de0;--m1:#f47230;--m2:#00b894;--m3:#f2a600;--m4:#ee7fac;--m5:#6a4ce2}
+@media(prefers-color-scheme:dark){:root{--bg:#141715;--card:#1e2320;--ink:#e8ece8;--soft:#a0aaa3;--line:#333a35;--track:#333a35;--fill:#338ced;--live:#5fd39b;--livebg:#17352a;--warn:#f0b35c;--warnbg:#3a2b14;--bad:#ff8a80;--you:#b3a5fb;--youbg:#28233f;--yout:#141715;
+--m0:#338ced;--m1:#e76624;--m2:#00a888;--m3:#d28e05;--m4:#e24d8b;--m5:#9887ef}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{padding:18px 16px 48px}
+header{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:baseline}
+h1{font-size:22px;margin:0}
+.soft{color:var(--soft);font-size:13px}
+.bad{color:var(--bad);font-size:13px}
+a{color:inherit;text-underline-offset:2px;text-decoration-thickness:1px}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:left}
+:focus-visible{outline:2px solid var(--fill);outline-offset:2px;border-radius:4px}
+.bar{display:flex;flex-wrap:wrap;gap:10px 24px;margin:14px 0}
+.group{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.group>span{font-size:13px;color:var(--soft);margin-right:2px}
+.chip{display:inline-flex;align-items:center;gap:6px;min-height:32px;padding:4px 11px;border:1px solid var(--line);border-radius:16px;background:var(--card);font-size:14px}
+.chip[aria-pressed=false]{background:none;color:var(--soft);text-decoration:line-through}
+.pick .chip[aria-pressed=false]{text-decoration:none}
+.pick .chip[aria-pressed=true]{border-color:var(--ink);font-weight:600}
+.sw{flex:none;display:inline-block;width:10px;height:10px;border-radius:3px;background:var(--c)}
+.sessions{display:flex;flex-wrap:wrap;gap:8px}
+.ses{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 11px;font-size:14px}
+.ses.ask{border-color:var(--bad)}
+.you{border:2px solid var(--you);border-radius:10px;background:var(--youbg);padding:12px 14px;margin:0 0 14px}
+.you h2{font-size:17px;margin:0 0 4px}
+.you .p{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;justify-content:space-between;margin:10px 0 2px}
+.you .p b{font-size:15px}
+.todo{display:flex;gap:12px;justify-content:space-between;align-items:center;padding:7px 0;border-top:1px solid var(--line)}
+.todo>div{min-width:0;overflow-wrap:anywhere}
+.todo>.does{flex:none;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;max-width:50%}
+.go{flex:none;display:inline-flex;align-items:center;min-height:34px;padding:4px 13px;border-radius:17px;background:var(--you);color:var(--yout);font-weight:600;font-size:14px;text-decoration:none}
+.go.all{background:none;color:inherit;border:1px solid var(--you)}
+.k.mine{border-color:var(--you);background:var(--youbg)}
+.board{overflow-x:auto;border-top:1px solid var(--line);margin-top:14px}
+.grid{display:grid}
+.h{font-size:13px;font-weight:600;padding:9px 8px;border-bottom:1px solid var(--line)}
+.h span{color:var(--soft);font-weight:400;margin-left:5px}
+.row{padding:12px 12px 14px 0;border-bottom:1px solid var(--line);position:sticky;left:0;background:var(--bg);z-index:1;overflow-wrap:anywhere}
+.row h2{font-size:16px;margin:0 0 4px}
+.cell{padding:8px;border-bottom:1px solid var(--line);border-left:1px solid var(--line)}
+.prog{display:block;width:100%;margin:6px 0;font-size:14px}
+.prog u{text-underline-offset:2px;text-decoration-thickness:1px}
+.meter{display:block;height:8px;border-radius:4px;background:var(--track);overflow:hidden;margin-top:4px}
+.meter i{display:block;height:100%;background:var(--fill)}
+.k{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 9px;margin-bottom:7px;overflow-wrap:anywhere;font-size:13px}
+.k.live{border-color:var(--live);background:var(--livebg)}
+.k.quiet{border-color:var(--warn);background:var(--warnbg)}
+.k .id{font-size:15px;font-weight:600}
+.t{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;font-size:14px;margin:2px 0 5px}
+.who{display:flex;gap:6px;align-items:center;font-weight:600}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--live);margin-right:6px}
+.quiet .dot{background:var(--warn)}
+.open{display:inline-block;margin-top:5px;font-weight:600}
+.more{font-size:13px;color:var(--soft);text-decoration:underline;padding:4px 0}
+.fold{font-weight:600;min-height:32px;overflow-wrap:anywhere}
+.fold::before{content:"\25BC\FE0E";display:inline-block;width:18px;font-size:11px;color:var(--soft);vertical-align:1px}
+.fold[aria-expanded=false]::before{content:"\25B6\FE0E"}
+#sessions>.fold{width:100%}
+#all{margin-top:10px}
+.none{padding:28px 0}
+details{margin-top:12px}
+summary{cursor:pointer;font-size:14px;padding:6px 0}
+li{margin:4px 0;font-size:14px}
+dialog{width:min(640px,calc(100vw - 24px));max-height:86vh;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);padding:18px}
+dialog::backdrop{background:#0007}
+dialog h2{margin:0;font-size:19px}
+dialog h3{margin:16px 0 4px;font-size:15px}
+button:disabled,button[aria-disabled=true]{opacity:.45;cursor:default}
+.group .more{min-height:32px;padding:4px 6px}
+.row .go{margin:6px 0}
+.dh{display:flex;justify-content:space-between;gap:12px}
+.ms{padding:10px 0;border-top:1px solid var(--line)}
+.ms>div:first-child{display:flex;justify-content:space-between;gap:12px}
+.ms b{font-variant-numeric:tabular-nums}
+@media(prefers-reduced-motion:no-preference){.live .dot{animation:p 1.8s infinite}@keyframes p{50%{opacity:.35}}}
+@media(max-width:760px){
+.board{overflow:visible}.grid{display:block;min-width:0!important}.h,.cell.empty{display:none}
+.row{position:static;border:0;padding:16px 0 6px}.cell{border:0;padding:4px 0}
+.cell::before{content:attr(data-stage);display:block;font-size:13px;font-weight:600;margin:4px 0 5px}
+.chip,.group .more{min-height:38px}.group .more{min-width:38px;text-align:center}}
+.pick+.pick{margin-top:8px}
+#tip{position:fixed;z-index:5;width:min(390px,calc(100vw - 24px));max-height:min(60vh,460px);overflow:auto;background:var(--card);color:var(--ink);border:1px solid var(--soft);border-radius:10px;box-shadow:0 6px 24px #0004;padding:12px 14px;font-size:14px;overflow-wrap:anywhere}
+#tip p{margin:6px 0}#tip h3{font-size:13px;margin:10px 0 2px}#tip ul{margin:0;padding-left:18px}#tip li{margin:2px 0}
+@media(hover:hover){.info{display:none}}
+[hidden]{display:none!important}
+#tabs{margin:14px 0 0}
+#machines{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:12px;align-items:start;margin-top:14px}
+.mc{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;overflow-wrap:anywhere}
+.mc.lost{border-color:var(--bad)}
+.mc h2{font-size:17px;margin:0;display:flex;gap:8px;align-items:center}
+.mc h3{font-size:14px;margin:14px 0 2px}
+.mc .job{padding:7px 0;border-top:1px solid var(--line);font-size:14px}
+.mc .job .job{border:0;padding:3px 0 0 14px}
+.mc ul{list-style:none;margin:0;padding:0}
+.load{font-size:15px;font-weight:600;margin:8px 0 6px}
+.load.busy{color:var(--warn)}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Agent board</h1><span class="soft" id="sum" role="status"></span><span id="alerts"></span><a class="soft" id="guides" href="/docs" hidden>Guides</a></header>
+<p class="soft" id="note" hidden></p>
+<div class="group pick" id="tabs" role="group" aria-label="View"></div>
+<section id="machines" aria-label="Machines" hidden></section>
+<div class="bar" id="filters"></div>
+<section id="you" aria-label="For you"></section>
+<div class="sessions" id="sessions"></div>
+<div id="all"></div>
+<div class="board" id="board"><div class="grid" id="grid"></div></div>
+<div id="lists"></div>
+</main>
+<dialog id="dlg" aria-labelledby="dlgt"></dialog>
+<script>
+const SNAP=__DATA__;
+const NAMES={investigating:'Investigating',coding:'Coding',ready:'Ready for review',reviewing:'Reviewing',fixing:'Fix round',owner:'Waiting for you',yours:'Yours to do',merging:'Merging',stuck:'Stuck merge',merged:'Merged today',other:'Other agents'};
+const OPTIONAL=['investigating','yours','stuck','other'],CAP=4,NOBODY='Unknown';
+const by=id=>document.getElementById(id);
+const $=(t,c,...x)=>{const e=document.createElement(t);if(c)e.className=c;e.append(...x.filter(v=>v!=null));return e};
+const ago=s=>s<90?'just now':s<5400?Math.round(s/60)+' min':s<129600?Math.round(s/3600)+' h':Math.round(s/86400)+' days';
+const past=s=>s<90?'just now':ago(s)+' ago';
+const same=(a,b)=>(a||'').toLowerCase()===(b||'').toLowerCase();
+const short=p=>p.split('/').pop();
+const plural=(n,w)=>`${n} ${w}${n==1?'':'s'}`;
+// 99.6% must not read as finished.
+const pct=(c,o)=>c+o?(o?Math.min(99,Math.round(100*c/(c+o))):100):null;
+
+// What you hide is remembered in this browser. New machines and projects show up by default.
+let ui={tab:'work',rows:'project',show:'all',hideM:[],hideP:[],shut:['you']}; // the list of things for you starts shut, so the status comes first
+try{ui={...ui,...JSON.parse(localStorage.getItem('agentboard')||'{}')}}catch{}
+const save=()=>{try{localStorage.setItem('agentboard',JSON.stringify(ui))}catch{}};
+// A shut section keeps its heading and counts, so nothing waiting for you goes unseen.
+const shut=k=>ui.shut.includes(k);
+const setShut=(keys,on)=>{ui.shut=[...ui.shut.filter(k=>!keys.includes(k)),...(on?keys:[])];save();draw(last)};
+const toggle=(k,...x)=>{const b=button('fold','shut'+k,()=>setShut([k],!shut(k)),...x);b.setAttribute('aria-expanded',!shut(k));return b};
+const laneKey=l=>'lane '+l.id.toLowerCase();
+const expanded=new Set(),folds=new Set();
+let last=null,milestonesOf=null,startOf=null,askOf=null,startOn=null,startWith=null,startSaid='',spots=new Map();
+
+const link=(text,href)=>{const a=$('a','',text);a.href=href;a.target='_blank';a.rel='noopener';return a};
+const ghLink=(p,k,r)=>{const a=link(`${k=='pr'?'PR':'Issue'} #${r}`,`https://github.com/${p}/${k=='pr'?'pull':'issues'}/${+r}`);a.className='id';a.dataset.about=p+'#'+r;return a};
+// Opens a new cloud session with the repo chosen and this typed in. You press send. claude.ai sometimes keeps another
+// repo chosen, so the text names the one it is for.
+const forMe=(p,c)=>'https://claude.ai/code?'+new URLSearchParams({prompt:`Run /for-me for ${c?`${c.kind=='pr'?'PR':'issue'} #${+c.ref} only, in ${p}`:p}. If this session is in another repository, stop and tell me.`,repositories:p}).toString().replace(/\+/g,'%20').replace(/%2F/g,'/');
+// The #no_universal_links part keeps the link in the browser: without it an iPhone or iPad hands it to the Claude app.
+const sessionLink=(x,text)=>/^session_\w+$/.test(x.remote||'')?link(text,'https://claude.ai/code/'+x.remote+'#no_universal_links'):null;
+const button=(cls,key,fn,...x)=>{const b=$('button',cls,...x);b.type='button';b.dataset.key=key;b.onclick=fn;return b};
+// Cost: what an issue's agents would cost at API prices, from each machine's subagent transcripts.
+const sumCost=rows=>{if(!rows.length)return null;let usd=0,priced=0,unpriced=0,seconds=0;
+  for(const r of rows){seconds+=Math.max(0,r.ended-r.started);for(const v of Object.values(r.models||{}))v==null?unpriced++:(usd+=v,priced++)}
+  return{usd:priced?usd:null,unpriced:unpriced?['?']:[],seconds,agents:rows.length}};
+const costOf=(d,p,k,ref,issue)=>ref==null?null:sumCost((d.costs||[]).filter(r=>same(r.project,p)&&r.ref!=null&&((r.kind=='issue'&&r.ref==(k=='pr'?issue:ref))||(k=='pr'&&r.kind=='pr'&&r.ref==ref))));
+const costText=c=>c?`${c.usd==null?'No price':'$'+c.usd.toFixed(2)+(c.unpriced.length?' + unpriced':'')} · ${c.seconds<90?'1 min':ago(c.seconds)} of agent time`:null;
+const costLine=c=>{const t=costText(c);if(!t)return null;const e=$('div','soft',t);e.title=last&&last.cost_note||'';return e};
+const meter=n=>{const i=$('i');i.style.width=n+'%';return $('span','meter',i)};
+
+// A list that stays open or shut through a redraw.
+const fold=(key,label,items)=>{if(!items.length)return null;const e=$('details','',$('summary','',label),$('ul','',...items));e.open=folds.has(key);e.ontoggle=()=>e.open?folds.add(key):folds.delete(key);return e};
+
+function cardsFrom(d){
+  const run=d.agents.filter(a=>!a.ended),out=[];
+  const item=a=>a.ref&&((Object.entries(d.github).find(([p])=>same(p,a.project))||[])[1]?.items||[]).find(i=>i.kind==a.kind&&i.ref==a.ref);
+  for(const a of run){const i=item(a);
+    out.push({live:true,quiet:a.quiet,project:a.project,stage:a.stage,machine:a.machine,run:a.run,remote:a.remote,kind:a.kind,ref:a.ref,round:a.round,role:a.role,
+      title:i&&i.title,cost:i?i.cost:costOf(d,a.project,a.kind,a.ref,a.kind=='issue'?a.ref:null),who:a.name?a.name.split(' ').slice(1).join(' '):`${a.machine} ${a.role}`,since:a.started,seen:a.seen,
+      key:a.project.toLowerCase()+'#'+((i&&i.issue)||a.ref||a.id)})}
+  for(const [p,g] of Object.entries(d.github))for(const i of g.items){
+    if(run.some(a=>same(a.project,p)&&a.kind==i.kind&&a.ref==i.ref))continue;
+    out.push({...i,project:p,who:i.idle?null:i.locked?i.machine:i.who?(i.machine?i.who.split(' ').slice(1).join(' '):i.who):'Unknown agent',key:p.toLowerCase()+'#'+(i.issue||i.ref)})}
+  return out}
+
+function draw(d){last=d;
+  const now=d.now,all=cardsFrom(d),gh=Object.entries(d.github);
+  const uniq=l=>[...new Map(l.filter(Boolean).map(x=>[x.toLowerCase(),x])).values()].sort((a,b)=>a.localeCompare(b));
+  const machines=uniq([...d.machines.map(m=>m.name),...all.map(c=>c.machine)]),projects=uniq([...gh.map(x=>x[0]),...d.agents.map(a=>a.project),...d.sessions.filter(s=>s.run).map(s=>s.project)]);
+  const colour=m=>{const i=machines.findIndex(x=>same(x,m));return i>=0&&i<6?`var(--m${i})`:'var(--soft)'};
+  const sw=m=>{const s=$('span','sw');s.style.setProperty('--c',colour(m));return s};
+  const okM=m=>!ui.hideM.some(x=>same(x,m||NOBODY)),okP=p=>!ui.hideP.some(x=>same(x,p));
+  const cards=all.filter(c=>(c.idle||okM(c.machine))&&okP(c.project)&&(ui.show=='all'||c.live||c.locked||(c.stage=='coding'&&!c.stale)));
+  const running=all.filter(c=>c.live).length;
+  by('note').hidden=!(d.costs||[]).length;by('note').textContent=(d.cost_note||'')+(d.live?'':' This machine’s agents only.');
+  by('sum').textContent=(d.live?`${plural(running,'agent')} running`:'Snapshot from GitHub, so no live agents')+` · ${new Date(now*1000).toLocaleString('en-GB',{dateStyle:'medium',timeStyle:'short'})}`+(d.problem?` · ${d.problem}`:'');
+
+  alertsBar(d);
+  // ---- tabs. Only the hosted board has machines to show.
+  const onMachines=!!d.connected&&ui.tab=='machines';
+  by('tabs').hidden=!d.connected;
+  if(d.connected)keep(()=>by('tabs').replaceChildren(...[['work','Work'],['machines',`Machines (${machineList(d).length})`]].map(([v,t])=>{const b=button('chip','tab'+v,()=>{ui.tab=v;save();draw(last)},t);b.setAttribute('aria-pressed',(v=='machines')==onMachines);return b})));
+  for(const x of ['filters','you','sessions','all','board','lists'])by(x).hidden=onMachines;
+  by('machines').hidden=!onMachines;
+  keep(()=>by('machines').replaceChildren(...onMachines?machinePanels(d,sw):[]));
+
+  // ---- filters
+  const flip=(list,x)=>()=>{ui[list]=ui[list].some(y=>same(y,x))?ui[list].filter(y=>!same(y,x)):[...ui[list],x];save();draw(last)};
+  const chip=(list,x,...inside)=>{const b=button('chip',list+x,flip(list,x),...inside);b.setAttribute('aria-pressed',!ui[list].some(y=>same(y,x)));return b};
+  const pick=(k,v,text)=>{const b=button('chip',k+v,()=>{ui[k]=v;save();draw(last)},text);b.setAttribute('aria-pressed',ui[k]==v);return b};
+  const group=(name,...x)=>{const g=$('div','group',$('span','',name),...x);g.setAttribute('role','group');g.setAttribute('aria-label',name);return g};
+  const lost=all.some(c=>!c.machine&&!c.idle);
+  const rows=group('Lanes',pick('rows','project','Projects'),pick('rows','session','Sessions')),show=group('Show',pick('show','all','Everything'),pick('show','run','Being worked on'));
+  rows.classList.add('pick');show.classList.add('pick');
+  // All and None. An open session's project may have no chip, and None hides that too. A button with nothing to do is only
+  // marked disabled, because a really disabled one would drop the keyboard's place.
+  const every=uniq([...projects,...d.sessions.map(s=>s.project)]),shown=every.filter(okP);
+  const set=(text,label,idle,to)=>{const b=button('more','projects '+text,()=>{if(idle)return;ui.hideP=to;save();draw(last)},text);b.setAttribute('aria-label',label);b.setAttribute('aria-disabled',idle);return b};
+  const sets=[set('All','All: show every project',!ui.hideP.length,[]),set('None','None: hide every project',!shown.length,[...ui.hideP,...shown])];
+  const off=ui.hideP.length+ui.hideM.length+(ui.show=='all'?0:1);
+  keep(()=>by('filters').replaceChildren(toggle('filters','Filters'+(shut('filters')&&off?` (${off} on)`:'')),...shut('filters')?[]:[group('Projects',...sets,...projects.map(p=>chip('hideP',p,short(p)))),
+    group('Machines',...machines.map(m=>chip('hideM',m,sw(m),m)),...(lost?[chip('hideM',NOBODY,NOBODY)]:[])),rows,show]));
+
+  // ---- what needs you. Follows the project switches but not the machine ones: it is yours wherever it runs.
+  const asks=d.sessions.filter(s=>s.state=='needs you'&&okP(s.project)),mine=all.filter(c=>c.stage=='owner'&&!c.live&&okP(c.project)),n=asks.length+mine.length;
+  document.title=(n?`(${n}) `:'')+'Agent board';
+  const go=(text,p,c,cls,label)=>{const key='ask '+p+(c?.ref||''),a=askable(d,p).length?button('','',()=>{startOf=p;askOf={c};startOn=null;startSaid='';starter();by('dlg').showModal()},text):link(text,forMe(p,c));a.dataset.key=key;a.className='go'+(cls||'');a.setAttribute('aria-label',label);return a};
+  const you=n?$('div','you',$('h2','',toggle('you',`${plural(n,'thing')} for you`)),...shut('you')?[]:[
+    ...asks.map(s=>{const o=sessionLink(s,'Open session');if(o)o.className='go';return $('div','todo',$('div','',$('b','',s.run||'A Claude session'),` on ${s.machine} is waiting for your reply `,$('span','soft',short(s.project))),o||$('span','soft','Remote Control is off'))}),
+    ...projects.flatMap(p=>{const l=mine.filter(c=>same(c.project,p)).sort((a,b)=>(b.kind=='pr')-(a.kind=='pr')||b.since-a.since);if(!l.length)return[];const k='you'+p,full=expanded.has(k),sk='you '+p.toLowerCase();
+      return [$('div','p',$('b','',toggle(sk,`${short(p)}: ${plural(l.length,'decision')}`)),go('Go through all',p,null,' all',`Go through all decisions in ${short(p)}`)),
+        ...(shut(sk)?[]:full?l:l.slice(0,3)).map(c=>{const m=mergeButton(d,c,'you'),press=m&&m.tagName=='BUTTON';return $('div','todo',$('div','',ghLink(c.project,c.kind,c.ref),` ${c.title} `,$('span','soft',past(now-c.since)),...(m&&!press?[' ',m]:[])),$('div','does',press?m:null,go('Decide',p,c,press?' all':'',`Decide ${c.kind=='pr'?'PR':'issue'} ${c.ref}`)))}),
+        ...(l.length>3&&!shut(sk)?[button('more','more'+k,()=>{full?expanded.delete(k):expanded.add(k);draw(last)},full?'Show fewer':`Show ${l.length-3} more`)]:[])]})]):null;
+  keep(()=>by('you').replaceChildren(...(you?[you]:[])));
+
+  // ---- open sessions
+  const ses=d.sessions.filter(s=>okM(s.machine)&&okP(s.project)).sort((a,b)=>(b.state=='needs you')-(a.state=='needs you')||b.seen-a.seen);
+  keep(()=>by('sessions').replaceChildren(...ses.length?[toggle('sessions',plural(ses.length,'open session'))]:[],...(shut('sessions')?[]:ses).map(s=>{const n=all.filter(c=>c.live&&s.run&&c.run==s.run).length;
+    return $('div','ses'+(s.state=='needs you'?' ask':''),$('div','who',sw(s.machine),s.run||'Session with no ID'),
+      $('div','soft',`${s.machine}, ${short(s.project)}, ${plural(n,'agent')}, ${s.state=='finished'?'finished, you can archive it':s.state}`),
+      sessionLink(s,'Open session')||$('span','soft','Remote Control is off'))})));
+
+  // ---- lanes
+  const lanes=ui.rows=='project'?projects.filter(okP).map(p=>({id:p,project:p,cards:cards.filter(c=>same(c.project,p))}))
+    :[...new Set([...ses.map(s=>s.run),...cards.filter(c=>c.stage!='merged').map(c=>c.run)].filter(Boolean))].map(r=>({id:r,run:r,cards:cards.filter(c=>c.run==r)}));
+  const keys=lanes.map(laneKey),allShut=keys.every(shut);
+  keep(()=>by('all').replaceChildren(...keys.length>1?[button('more','all',()=>setShut(keys,!allShut),allShut?'Expand all':'Collapse all')]:[]));
+  const stages=d.stages.filter(s=>!OPTIONAL.includes(s)||cards.some(c=>c.stage==s));
+  const grid=by('grid');grid.style.gridTemplateColumns=`210px repeat(${stages.length},minmax(0,1fr))`;grid.style.minWidth=210+stages.length*166+'px';
+  const cells=[$('div','h',ui.rows=='project'?'Project':'Session'),...stages.map(s=>$('div','h',NAMES[s],$('span','',cards.filter(c=>c.stage==s&&!c.stale&&(ui.rows=='project'||c.run)).length)))];
+  for(const l of lanes){
+    if(shut(laneKey(l))){
+      const counts=stages.map(s=>[s,l.cards.filter(c=>c.stage==s&&!c.stale).length]).filter(x=>x[1]);
+      cells.push($('div','row',$('h2','',toggle(laneKey(l),l.project?short(l.project):l.run)),$('div','soft',counts.map(([s,n])=>`${n} ${NAMES[s].toLowerCase()}`).join(', ')||'Nothing in progress')),...stages.map(()=>$('div','cell empty')));
+      continue}
+    cells.push(l.project?projectHead(d,l.project,now):sessionHead(d,l,sw));
+    for(const s of stages){const here=l.cards.filter(c=>c.stage==s&&!c.stale).sort((a,b)=>(b.live||0)-(a.live||0)||(s=='merged'?b.since-a.since:a.since-b.since)),k=l.id+s,openAll=expanded.has(k);
+      const c=$('div','cell'+(here.length?'':' empty'),...(openAll?here:here.slice(0,CAP)).map(x=>card(x,now,sw,!l.project)));c.dataset.stage=`${NAMES[s]} (${here.length})`;
+      if(here.length>CAP)c.append(button('more','more'+k,()=>{openAll?expanded.delete(k):expanded.add(k);draw(last)},openAll?'Show fewer':`Show ${here.length-CAP} more`));
+      cells.push(c)}}
+  keep(()=>grid.replaceChildren(...cells));
+  if(!lanes.length){const n=$('div','none soft',projects.length&&!projects.some(okP)?'No projects are selected. To bring them back, click All or a project under Filters at the top.':ui.rows=='project'?'No projects yet.':'No work sessions yet. They appear once /work has started one.');n.style.gridColumn='1/-1';grid.append(n)}
+  if(onMachines)spots=new Map();else glide(grid);
+
+  // ---- lists under the board
+  const stale=all.filter(c=>c.stale&&!c.live&&okM(c.machine)&&okP(c.project)).sort((a,b)=>a.since-b.since),gone=d.agents.filter(a=>a.ended&&okM(a.machine)&&okP(a.project)).sort((a,b)=>b.ended-a.ended);
+  keep(()=>by('lists').replaceChildren(...[
+    ...(stale.length?[$('h2','','Abandoned claims'),$('p','soft','An agent took these issues, then left no pull request and no comment for 3 days.')]:[]),
+    ...projects.map(p=>{const mine=stale.filter(c=>same(c.project,p));return fold('stale '+p,`${short(p)}: ${plural(mine.length,'abandoned claim')}`,mine.length?[claimsButton(d,p,'below')||$('li','soft','The next /work there checks them. To do it from here, let a machine start work in this project.'),...mine.map(c=>$('li','',ghLink(c.project,c.kind,c.ref),` ${c.title} `,$('span','soft',`(${c.who||NOBODY}, claimed ${past(now-c.since)}${c.held?`, ${c.held}, so agents leave it alone`:''})`)))]:[])}),
+    fold('gone',`${plural(gone.length,'agent')} finished in the last 30 minutes`,gone.map(a=>$('li','',a.ref?ghLink(a.project,a.kind,a.ref):null,` ${a.name||a.machine+' '+a.role}: ${a.result||'finished'} `,$('span','soft',past(now-a.ended))))),
+    fold('off',`${plural((d.hidden||[]).length,'project')} taken off the board`,(d.hidden||[]).map(p=>$('li','',short(p)+' ',button('more','on'+p,()=>takeOff(p,false),'Put back'))))].filter(Boolean)));
+  if(milestonesOf)milestones();if(startOf)starter()}
+
+function card(c,now,sw,named){
+  const top=$('div','',c.live?$('span','dot'):null,c.ref?ghLink(c.project,c.kind,c.ref):$('b','',c.role),c.round?` round ${c.round}`:null);
+  const time=c.quiet?`silent for ${ago(now-c.seen)}`:c.live?`running ${ago(now-c.since)}`:c.stage=='merged'?`merged ${past(now-c.since)}`:c.kind=='issue'&&!c.idle?`claimed ${past(now-c.since)}`:`updated ${past(now-c.since)}`;
+  const e=$('div','k'+(c.live?' live':c.stage=='owner'?' mine':'')+(c.quiet?' quiet':''),top,named?$('div','soft',short(c.project)):null,c.title?$('div','t',c.title):null,partOf(last,c),c.why?$('div','bad',c.why):null,c.who?$('div','who',sw(c.machine),c.who):null,$('div','soft',time),costLine(c.cost),
+    !named&&c.run?$('div','soft',(c.live||c.kind=='issue'?'':'from ')+c.run):null);
+  if(c.stage=='owner'&&!c.live){const a=askable(last,c.project).length?button('open','card ask '+c.project+c.ref,()=>{startOf=c.project;askOf={c};startOn=null;startSaid='';starter();by('dlg').showModal()},'Decide'):link('Decide',forMe(c.project,c));a.className='open';e.append($('div','',a));const m=mergeButton(last,c,'card');if(m)e.append($('div','',m))}
+  if(c.stage=='yours'&&!c.live){const a=askable(last,c.project).length?button('open','card do '+c.project+c.ref,()=>{startOf=c.project;askOf={c};startOn=null;startSaid='';starter();by('dlg').showModal()},'Work on it'):link('Work on it',forMe(c.project,c));a.className='open';a.setAttribute('aria-label',`Work on issue ${c.ref}`);e.append($('div','',a))}
+  const open=c.stage!='merged'&&sessionLink(c,'Open session');if(open){open.className='open';e.append($('div','',open))}
+  if(c.ref){e.dataset.about=c.project+'#'+c.ref;const i=infoButton(c.project,c.ref);if(i)e.append($('div','',i))}
+  e.dataset.move=c.key;return e}
+
+// What an issue is for, and what it is connected to: on pointing at it, on reaching its link with the keyboard, and
+// with "Details" where nothing can hover. Only the hosted board can answer, and it asks GitHub only then.
+const infoButton=(p,r)=>last&&last.about?button('more info',`info ${p}#${r}`,e=>{const b=e.currentTarget;tipFor==p+'#'+r?untip():tip(p+'#'+r,b)},'Details'):null;
+const told=new Map();let tipFor=null,tipTimer=0;
+function untip(){clearTimeout(tipTimer);tipFor=null;by('tip')?.remove()}
+async function tip(key,at){
+  untip();tipFor=key;const [p,r]=key.split('#'),box=$('div','',$('p','soft','Reading it from GitHub…')),spot=at.getBoundingClientRect();box.id='tip';box.setAttribute('role','status');
+  // A dialog makes everything outside it unreachable, so there it goes inside.
+  (at.closest('dialog')||document.body).append(box);
+  const place=()=>{const w=box.offsetWidth,h=box.offsetHeight,right=spot.right+8+w<=innerWidth-8,left=spot.left-8-w>=8;
+    box.style.left=(right?spot.right+8:left?spot.left-8-w:Math.max(12,Math.min(spot.left,innerWidth-w-12)))+'px';
+    box.style.top=Math.max(8,right||left?Math.min(spot.top,innerHeight-h-8):spot.bottom+6+h<=innerHeight-8?spot.bottom+6:spot.top-h-6)+'px'};
+  place();
+  const had=told.get(key);let a=had&&Date.now()-had.at<3e5?had.a:null;
+  if(!a){try{const q=await fetch('/api/issue?'+new URLSearchParams({project:p,ref:r}),{redirect:'manual'});if(!q.ok)throw 0;a=await q.json();told.set(key,{a,at:Date.now()})}catch{}}
+  if(tipFor!=key||!box.isConnected)return;
+  const about=i=>{const l=link(`#${i.ref} ${i.title}`,`https://github.com/${p}/issues/${+i.ref}`);return $('li','',l,' ',$('span','soft',i.state))};
+  box.replaceChildren(...!a?[$('p','bad','It could not be read from GitHub just now.')]:[$('b','',`#${r} ${a.title}`),$('div','soft',cap(a.state)+(a.milestone?`, in ${a.milestone}`:'')),
+    a.goal?$('p','',a.goal):$('p','soft','It has no description.'),
+    ...(a.done.length?[$('h3','','Done when'),$('ul','',...a.done.map(x=>$('li','',x)),a.more?$('li','soft',`and ${a.more} more`):null)]:[]),
+    ...a.links.flatMap(l=>[$('h3','',l.how),$('ul','',...l.issues.map(about))])]);
+  place()}
+const later=(fn,ms)=>{clearTimeout(tipTimer);tipTimer=setTimeout(fn,ms)};
+addEventListener('pointerover',e=>{if(e.pointerType!='mouse'||!last||!last.about)return;
+  const t=e.target.closest?.('#tip,[data-about]');if(!t){if(tipFor||tipTimer)later(untip,250)}
+  else if(t.id=='tip'||t.dataset.about==tipFor)clearTimeout(tipTimer);else later(()=>{const at=t.isConnected?t:document.querySelector(`${by('dlg').open?'dialog ':''}[data-about="${t.dataset.about}"]`);if(at)tip(t.dataset.about,at)},350)});
+addEventListener('focusin',e=>{if(last&&last.about&&e.target.matches?.('a[data-about]:focus-visible')&&!e.target.closest('#tip'))tip(e.target.dataset.about,e.target)});
+addEventListener('focusout',e=>{if(tipFor&&e.target.matches?.('a[data-about]'))later(untip,250)});
+addEventListener('pointerdown',e=>{if(tipFor&&!e.target.closest?.('#tip,.info'))untip()});
+addEventListener('keydown',e=>{if(e.key=='Escape'&&tipFor){e.preventDefault();untip()}},true);
+for(const moved of ['wheel','touchmove'])addEventListener(moved,e=>{if(tipFor&&!e.target.closest?.('#tip'))untip()},{passive:true});
+
+// Taking a project off the board is kept by the hosted board, so it holds in every browser. The Python board has no such list.
+async function takeOff(project,hide){try{const r=await fetch('/api/projects',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},body:JSON.stringify({project,hide})});if(r.type=='opaqueredirect')return location.reload();if(!r.ok)throw 0;if(!hide){ui.hideP=ui.hideP.filter(x=>!same(x,project));save()}}catch{by('sum').textContent='That did not work, so nothing changed. Try again';return}tick()}
+// "Check now" reads one project from GitHub without waiting for its turn. It says so until the answer is on the page.
+const checking=new Map();
+const answered=(p,c)=>{const g=last.github[p];return !g||g.at!=c.at||(g.error&&!c.error)||Date.now()>c.till};
+async function checkNow(p,g){const c={at:g.at,error:g.error,till:Date.now()+18e4};checking.set(p,c);draw(last);
+  try{const r=await fetch('/api/check',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},body:JSON.stringify({project:p})});if(r.type=='opaqueredirect')return location.reload();if(!r.ok)throw 0}
+  catch{checking.delete(p);draw(last);by('sum').textContent='That could not be checked. Try again';return}
+  while(!answered(p,c)){await new Promise(r=>setTimeout(r,3000));await tick()}
+  checking.delete(p);draw(last)}
+function checkButton(d,p,g){if(!d.check)return null;
+  const on=checking.has(p),b=button('more','check'+p,()=>{if(!checking.has(p))checkNow(p,g)},on?'Checking…':'Check now');b.setAttribute('aria-disabled',on);b.setAttribute('aria-label',`${on?'Checking':'Check'} ${short(p)} on GitHub now`);return $('div','',b)}
+const offButton=(d,p)=>d.hidden?button('more','off'+p,()=>takeOff(p,true),'Take off the board'):null;
+
+// Connecting a machine. `agentboard.py setup` prints a link ending #connect=NAME.HASH, where HASH is of a token only that
+// machine has. Anyone could send you such a link, so it asks first and shows what the terminal shows.
+async function tell(machine,hash){const r=await fetch('/api/machines',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},body:JSON.stringify({machine,hash})});if(!r.ok)throw 0;tick()}
+async function disconnect(m){if(!confirm(`Disconnect ${m}? The board stops listening to it until you run setup there again.`))return;try{await tell(m,null)}catch{by('sum').textContent='That did not work, so nothing changed. Try again'}}
+function connecting(){
+  const m=/^#connect=([\w-]{1,40})\.([0-9a-f]{64})$/.exec(location.hash);if(!m||!last.connected)return;
+  history.replaceState(null,'',location.pathname);
+  const [,name,hash]=m,dlg=by('dlg'),t=$('h2','',`Connect ${name}?`),said=$('p','bad');t.id='dlgt';said.setAttribute('role','status');
+  const again=last.connected.some(x=>same(x.machine,name));
+  const yes=button('go','connect',async()=>{yes.disabled=true;try{await tell(name,hash);dlg.close()}catch{yes.disabled=false;said.textContent='That did not work, so nothing changed. Try again.'}},'Connect');
+  dlg.replaceChildren($('div','dh',t,button('chip','close',()=>dlg.close(),'Cancel')),
+    $('p','','Only do this if you have just run setup on that machine, and it shows this code: ',$('b','',hash.slice(0,8))),
+    $('p','soft',(again?`This replaces the token ${name} has now. `:'')+'It can then report to the board, and collect work you start for it.'),said,yes);
+  dlg.showModal()}
+
+// Alerts: the hosted board sends this browser a notification when something needs you. `alertsIn` is whether this one has
+// them on, or undefined until it has said.
+let alertsIn,alertsSaid='',alertsBusy=false,alertsAsked=false;
+const canAlert=()=>'serviceWorker' in navigator&&'PushManager' in window&&'Notification' in window;
+const tellAlerts=async x=>{const r=await fetch('/api/alerts',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},body:JSON.stringify(x)});if(r.type=='opaqueredirect')location.reload();if(!r.ok)throw Error(r.status==409?await r.text():'That did not work, so nothing changed. Try again')};
+const subscribed=async()=>(await navigator.serviceWorker.getRegistration('/'))?.pushManager.getSubscription();
+async function alertsNow(){ // once, when the board opens
+  try{const s=canAlert()?await subscribed():null;if(s&&Notification.permission=='granted')await tellAlerts({on:s,again:true});alertsIn=!!s&&Notification.permission=='granted'}catch{alertsIn=false}
+  alertsBar(last)}
+async function alertsOn(){
+  alertsBusy=true;alertsSaid='';let s=null;
+  try{if(await Notification.requestPermission()!='granted')throw Error('This browser blocks notifications from the board. Allow them in its settings for this site, then try again');
+    alertsBar(last);await navigator.serviceWorker.register('/alerts.js');const reg=await navigator.serviceWorker.ready,key=Uint8Array.from(atob(last.alerts.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+    s=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});await tellAlerts({on:s});alertsIn=true}
+  catch(x){if(s)await s.unsubscribe().catch(()=>{});alertsIn=false;alertsSaid=x.name=='Error'?x.message:'This browser could not switch alerts on'}
+  alertsBusy=false;alertsBar(last)}
+async function alertsOff(){
+  alertsBusy=true;alertsSaid='';
+  try{const s=await subscribed();if(s){await tellAlerts({off:s.endpoint});await s.unsubscribe()}alertsIn=false}catch(x){alertsSaid=x.message}
+  alertsBusy=false;alertsBar(last)}
+function alertsBar(d){
+  if(d)by('guides').hidden=!d.alerts; // only the hosted board has them
+  if(!d||!d.alerts||alertsIn===undefined)return by('alerts').replaceChildren();
+  if(!canAlert())return by('alerts').replaceChildren($('span','soft',/iP(hone|ad)/.test(navigator.userAgent)||navigator.maxTouchPoints>1&&/Mac/.test(navigator.userAgent)?'For alerts on this device: Share, Add to Home Screen, then open the board from there':'This browser cannot show alerts'));
+  const b=button('more','alerts',alertsIn?alertsOff:alertsOn,alertsIn?'Turn off alerts':'Turn on alerts');b.disabled=alertsBusy;
+  const said=$('span','bad',alertsSaid);said.setAttribute('role','status');
+  keep(()=>by('alerts').replaceChildren(b,alertsSaid?' ':'',said))}
+
+// Starting work on a machine. Only the hosted board has `runners`: it needs a sign-in, which the Python board does not have.
+const runnersFor=(d,p)=>(d.runners||[]).filter(r=>r.projects.some(x=>same(x,p)));
+const startButton=(d,p)=>runnersFor(d,p).length?$('div','',button('go','start'+p,()=>{startOf=p;startOn=startWith=null;startSaid='';starter();by('dlg').showModal()},'Start work')):null;
+// Issues an agent claimed and left. The Start window can pick one up again, or have them all checked.
+const abandoned=(d,p)=>(((Object.entries(d.github).find(([x])=>same(x,p))||[])[1]||EMPTY).items||[]).filter(i=>i.stale&&!i.held&&!d.agents.some(a=>!a.ended&&same(a.project,p)&&a.ref==i.ref)).sort((a,b)=>a.since-b.since);
+const claimsButton=(d,p,where)=>runnersFor(d,p).length?button('more','claims '+where+p,()=>{folds.add('claims '+p);startOf=p;startOn=startWith=null;startSaid='';starter();by('dlg').showModal()},where=='below'?'Pick up or check these':plural(abandoned(d,p).length,'abandoned claim')):null;
+const SAID={queued:'waiting for the machine to pick it up',taken:'starting',expired:'not started: the machine did not pick it up within 10 minutes',lost:'the machine picked it up but never said what happened'};
+const launched=(d,p,now)=>(d.launches||[]).filter(l=>same(l.project,p)).slice(0,3).map(l=>launchLine(l,now));
+const MERGED={queued:'waiting for the machine to pick it up',taken:'merging',merged:'merged',merging:'GitHub merges it when the required checks pass',expired:'not merged: the machine did not pick it up within 10 minutes',lost:'the machine never said what happened. Look at the pull request before you try again'};
+const launchLine=(l,now,named)=>{
+  const text=l.kind=='merge'?MERGED[l.state]||`not merged: ${l.why}`:l.state=='started'?(l.doing=='finished'?'finished, you can archive its session':'started'+(l.doing?`, ${l.doing}`:'')):l.state=='refused'?`not started: ${l.why}`:SAID[l.state]||l.state;
+  const e=$('div',['refused','expired','lost'].includes(l.state)?'bad':'soft',$('b','',(named?short(l.project)+' ':'')+(w=>named?w:cap(w))(l.kind=='backlog'?'backlog':l.kind=='claims'?'abandoned claims':l.kind=='decisions'?'your decisions':`${{claim:'issue',decide:'decision on',merge:'merge of PR'}[l.kind]||l.kind} #${l.ref}`)),`${named?'':` on ${l.machine}`}${l.model?` with ${cap(l.model)}`:''}${l.hands_off?', hands-off':''}: ${text} `,$('span','soft',`(${past(now-l.changed)})`));
+  const o=l.state=='started'&&l.doing!='ended'&&sessionLink(l,'Open session');if(o){o.className='open';e.append(' ',o)}return e};
+const MODELS=['sonnet','opus','fable'],cap=s=>s[0].toUpperCase()+s.slice(1);
+async function start(what){startSaid='Asking…';starter();
+  try{const r=await fetch('/api/launch',{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json'},body:JSON.stringify({project:startOf,machine:startOn,...(!askOf&&startWith?{model:startWith}:{}),...(!askOf&&ui.handsOff&&handsOffOn(startOn)?{hands_off:true}:{}),...what})});
+    if(r.type=='opaqueredirect')return location.reload();if(r.status==409){startSaid=await r.text()+'.';return starter()}if(!r.ok)throw 0;if(askOf){startSaid='';starter();tick()}else{by('dlg').close();tick()}}
+  catch{startSaid='That did not work, so nothing happened. Try again.';if(startOf)starter()}}
+const handsOffOn=m=>runnersFor(last,startOf).some(r=>r.machine==m&&(r.hands_off||[]).some(x=>same(x,startOf)));
+const BUSY=6; // sessions and agents at work on one machine: about two runs of /work
+// One machine that answers is chosen for you. With more, you choose, and the least busy is recommended.
+const quietest=on=>on.filter(r=>r.awake).reduce((a,b)=>!a||b.running<a.running?b:a,null);
+const chipsFor=(on,up,best)=>on.map(r=>{const b=button('chip','on'+r.machine,()=>{startOn=r.machine;starter()},r.machine+(!r.awake?' (not answering)':` (${r.running||'nothing'} running${up.length>1&&r==best?', recommended':''})`));b.disabled=!r.awake;b.setAttribute('aria-pressed',r.machine==startOn);return b});
+const pickOf=chips=>{const e=$('div','group pick',$('span','','Machine'),...chips);e.setAttribute('role','group');e.setAttribute('aria-label','Machine');return e};
+// Decisions run /for-me in the project's own folder on a machine, so it cannot be the wrong project. A project no
+// machine can do that for keeps the claude.ai link.
+// Merging. A card has `merge` when a reviewer passed that commit and only your OK is missing. A machine you have switched
+// merging on for does it, with the project's own checks. A card that is a choice between options has only "Decide".
+const mergers=(d,p)=>runnersFor(d,p).filter(r=>(r.merges||[]).some(x=>same(x,p)));
+const mergeRun=(d,c)=>(d.launches||[]).find(l=>l.kind=='merge'&&same(l.project,c.project)&&l.ref==c.ref&&l.head==c.merge.head);
+function mergeButton(d,c,where){
+  if(!c.merge||!mergers(d,c.project).length)return null;
+  const l=mergeRun(d,c);if(l&&['queued','taken','merged','merging'].includes(l.state))return $('span','soft',l.state=='merged'?'Merged':l.state=='merging'?'Merges when its checks pass':'Merging…');
+  if(c.merge.no)return $('span','soft',`Can’t merge yet: ${c.merge.no}`);
+  const b=button('go','merge '+where+c.project+c.ref,()=>{startOf=c.project;askOf={c,merge:true};startOn=null;startSaid='';starter();by('dlg').showModal()},'Merge');b.setAttribute('aria-label',`Merge PR ${c.ref}`);return b}
+function merger(){
+  const p=startOf,{c}=askOf,dlg=by('dlg'),on=mergers(last,p),up=on.filter(r=>r.awake),best=quietest(on),mine=mergeRun(last,c);
+  if(!up.some(r=>r.machine==startOn))startOn=up.length==1?up[0].machine:null;
+  const t=$('h2','',`Merge PR #${c.ref} into ${short(p)}?`);t.id='dlgt';
+  const b=button('go','start merge',()=>start({merge:+c.ref,head:c.merge.head}),'Merge');b.disabled=!startOn||startSaid=='Asking…';
+  const over=mine&&!['refused','expired','lost'].includes(mine.state);
+  const said=$('p',startSaid=='Asking…'?'soft':'bad',startSaid);said.setAttribute('role','status');
+  keep(()=>dlg.replaceChildren($('div','dh',t,button('chip','close',()=>dlg.close(),over?'Close':'Cancel')),
+    $('p','',$('b','',c.title)),$('p','soft','Project ',p,', ',ghLink(p,'pr',c.ref),', commit ',link(c.merge.head.slice(0,7),`https://github.com/${p}/commit/${c.merge.head}`),'. A reviewer passed this commit.'),
+    $('p','','This puts it on the main branch. A merge can’t simply be undone.'),
+    $('p','soft','The machine merges only this commit, and first checks it against the latest main if it is behind. That can take several minutes. You can close this window.'),
+    pickOf(chipsFor(on,up,best)),...(!up.length?[$('p','bad','None of the machines that may merge is answering. Wake one and try again.')]:!startOn?[$('p','soft',`Choose where to run it. ${best.machine} is the least busy.`)]:[]),
+    said,...(mine?[launchLine(mine,last.now)]:[]),...(over?[]:[$('p','',b)])))}
+const askable=(d,p)=>runnersFor(d,p).filter(r=>(r.decisions||[]).some(x=>same(x,p)));
+function asker(){
+  const p=startOf,{c}=askOf,dlg=by('dlg'),on=askable(last,p),up=on.filter(r=>r.awake),best=quietest(on),what=c?{decide:+c.ref}:{decisions:true};
+  if(!up.some(r=>r.machine==startOn))startOn=up.length==1?up[0].machine:null;
+  const t=$('h2','',c?`${c.stage=='yours'?'Work on':'Decide'} ${c.kind=='pr'?'PR':'issue'} #${c.ref} in ${short(p)}`:`Go through every decision in ${short(p)}`);t.id='dlgt';
+  const mine=(last.launches||[]).find(l=>same(l.project,p)&&l.kind==(c?'decide':'decisions')&&(!c||l.ref==c.ref)),coming=mine&&['queued','taken'].includes(mine.state);
+  const open=mine&&mine.state=='started'&&mine.doing&&!['ended','finished'].includes(mine.doing),b=button(open?'chip':'go','start ask',()=>start(what),open?'Start another':'Start');b.disabled=!startOn||coming||startSaid=='Asking…';
+  const said=$('p',startSaid=='Asking…'?'soft':'bad',startSaid);said.setAttribute('role','status');
+  const other=link('Open it on claude.ai instead',forMe(p,c));
+  keep(()=>dlg.replaceChildren($('div','dh',t,button('chip','close',()=>dlg.close(),'Close')),...(c?[$('p','',c.title)]:[]),
+    $('p','soft','Runs /for-me in this project’s folder on that machine, with its browser and logins. It begins within about 30 seconds. Then press “Open session” to answer it.'),
+    pickOf(chipsFor(on,up,best)),...(!up.length?[$('p','bad','None of its machines is answering. Wake one, or use claude.ai.')]:!startOn?[$('p','soft',`Choose where to run it. ${best.machine} is the least busy.`)]:[]),
+    said,...(mine?[launchLine(mine,last.now)]:[]),$('p','',b),$('p','soft',other,'. That runs in the cloud, without your logins. Check that it shows ',$('b','',p),' before you press send.')))}
+function starter(){
+  if(askOf)return askOf.merge?merger():asker();
+  const p=startOf,dlg=by('dlg'),open=dlg.querySelector('#tip'),g=(Object.entries(last.github).find(([x])=>same(x,p))||[])[1]||EMPTY,on=runnersFor(last,p),top=dlg.scrollTop;
+  const up=on.filter(r=>r.awake),best=quietest(on);if(!up.some(r=>r.machine==startOn))startOn=up.length==1?up[0].machine:null;const chosen=up.find(r=>r.machine==startOn);
+  const t=$('h2','','Start work on '+short(p));t.id='dlgt';
+  const chips=chipsFor(on,up,best);
+  const load=!up.length?'None of its machines is answering.':!chosen?`Choose where to run it. ${best.machine} is the least busy.`:chosen.running<BUSY?'':chosen!=best&&best.running<BUSY?`${chosen.machine} already has ${chosen.running} sessions and agents at work. I recommend ${best.machine}, which has ${best.running||'none'}.`:`${chosen.machine} already has ${chosen.running} sessions and agents at work. I recommend waiting for some to finish: more will slow them all and use your Claude allowance faster. You can still start this.`;
+  const row=(kind,ref,title,note,can=true)=>{const b=button('go',`start ${kind} ${ref}`,()=>start({[kind]:ref}),'Start');b.disabled=!startOn||!can||startSaid=='Asking…';b.setAttribute('aria-label',`Start ${kind} ${ref}`);
+    const l=link(`#${ref}`,`https://github.com/${p}/${kind=='milestone'?'milestone':'issues'}/${+ref}`),e=$('div','',l,` ${title} `,note?$('span','soft',note):null,kind!='milestone'?infoButton(p,ref):null);if(kind!='milestone')l.dataset.about=e.dataset.about=p+'#'+ref;
+    return $('div','todo',e,b)};
+  const ms=(g.milestones||[]).filter(m=>m.open),ready=g.ready||[],pick=pickOf(chips),eps=epicsOf(last,p).filter(x=>same(x.project,p)&&x.done<x.total),canEpic=on.some(r=>r.machine==startOn&&(r.epics||[]).some(x=>same(x,p)));
+  // A project's /work must be new enough to take a model, and each machine has its own copy of it.
+  const takes=on.some(r=>r.machine==startOn&&(r.models||[]).some(x=>same(x,p)));if(!takes)startWith=null;
+  const coder=$('div','group pick',$('span','','Coder'),...[null,...MODELS].map(m=>{const b=button('chip','with'+m,()=>{startWith=m;starter()},m?cap(m):'Project default');b.disabled=!!m&&!takes;b.setAttribute('aria-pressed',m==startWith);return b}));coder.setAttribute('role','group');coder.setAttribute('aria-label','Coder model');
+  const why=startOn&&!takes?$('p','soft','To choose a model, upgrade this project’s copy of the framework on '+startOn+'.'):null;
+  const can=handsOffOn(startOn),decide=$('div','group pick',$('span','','Decisions'),...[[false,'Ask me'],[true,'Decide for me']].map(([v,t])=>{const b=button('chip','decide'+v,()=>{ui.handsOff=v;save();starter()},t);b.disabled=v&&!can;b.setAttribute('aria-pressed',v==!!(ui.handsOff&&can));return b}));decide.setAttribute('role','group');decide.setAttribute('aria-label','Decisions');
+  const how=!startOn?null:$('p','soft',!can?`To let it decide for you, upgrade this project’s copy of the framework on ${startOn}.`:ui.handsOff?'It takes the recommended option and carries on, and keeps a list for you to check. Protected files, money, live systems, deletions and anything marked owner-only still wait for you.':'It stops to ask you when a decision is yours.');
+  const next=button('go','start backlog',()=>start({backlog:true}),'Start');next.disabled=!startOn||startSaid=='Asking…';next.setAttribute('aria-label','Work through the backlog');
+  const left=abandoned(last,p),canClaims=on.some(r=>r.machine==startOn&&(r.claims||[]).some(x=>same(x,p)));
+  const claimGo=(key,label,what,text)=>{const b=button('go',key,()=>start(what),text);b.disabled=!canClaims||startSaid=='Asking…';b.setAttribute('aria-label',label);return b};
+  const claims=fold('claims '+p,`${plural(left.length,'abandoned claim')}`,left.length?[
+    ...(startOn&&!canClaims?[$('li','soft',`To use these buttons, upgrade this project’s copy of the framework on ${startOn}. Until then, “Work through the backlog” checks them too.`)]:[]),
+    $('li','todo',$('div','',$('b','','Check them all '),$('span','soft','Closes what is already done and frees the rest to be started. Writes no code')),claimGo('start claims','Check all abandoned claims',{claims:true},'Check')),
+    ...left.map(i=>$('li','todo',$('div','',ghLink(p,'issue',i.ref),` ${i.title} `,$('span','soft',`claimed ${past(last.now-i.since)} `),infoButton(p,i.ref)),claimGo('start claim '+i.ref,`Pick up issue ${i.ref}`,{claim:i.ref},'Pick up')))]:[]);
+  const said=$('p',startSaid=='Asking…'?'soft':'bad',startSaid);said.setAttribute('role','status');
+  keep(()=>dlg.replaceChildren($('div','dh',t,button('chip','close',()=>dlg.close(),'Close')),
+    $('p','soft','Runs /work on that machine. It deals with the project’s open pull requests first, then what you choose here. It begins within about 30 seconds.'),pick,...(load?[$('p',chosen||!up.length?'bad':'soft',load)]:[]),coder,...(why?[why]:[]),decide,...(how?[how]:[]),said,
+    $('div','todo',$('div','',$('b','','Work through the backlog '),$('span','soft','Takes the next ready issue, then the next, until none are left')),next),
+    ...(claims?[claims]:[]),
+    ...(eps.length?[$('h3','','Epics'),...(startOn&&!canEpic?[$('p','soft','To start one, upgrade this project’s copy of the framework on '+startOn+'.')]:[]),...eps.map(x=>row('epic',x.ref,x.title,`${x.done} of ${x.total} parts closed`,canEpic))]:[]),
+    ...(ms.length?[$('h3','','Milestones'),...ms.map(m=>row('milestone',m.number,m.title,`${m.open} open`))]:[]),
+    $('h3','','Issues ready to start'),...(ready.length?ready.map(i=>row('issue',i.ref,i.title)):[$('p','soft','None right now.')])));
+  if(open)dlg.append(open);dlg.scrollTop=top}
+const EMPTY={};
+// Epics: issues with sub-issues, which GitHub counts. One can have parts in several projects, and is shown in each.
+const epicsOf=(d,p)=>(d.epics||[]).filter(e=>same(e.project,p)||e.parts.some(x=>same(x.project,p)));
+const inEpic=(d,p,ref)=>ref==null?null:(d.epics||[]).find(e=>e.parts.some(x=>same(x.project,p)&&x.ref==ref));
+const partOf=(d,c)=>{const e=inEpic(d,c.project,c.issue??(c.kind=='issue'?c.ref:null));return e?$('div','soft','Part of ',link(e.title,`https://github.com/${e.project}/issues/${+e.ref}`)):null};
+function epicRow(p,e){
+  const here=x=>(same(x.project,p)?'':short(x.project))+'#'+x.ref,at=x=>link(here(x),`https://github.com/${x.project}/issues/${+x.ref}`),n=pct(e.done,e.total-e.done),open=e.parts.filter(x=>x.open);
+  const up=e.parent&&(last.epics||[]).find(x=>same(x.project,e.parent.project)&&x.ref==e.parent.ref);
+  const k='epic '+e.project+e.ref,list=$('details','',$('summary','',open.length?plural(open.length,'open part'):''),...open.map(x=>$('div','',at(x),' '+x.title)));list.open=folds.has(k);list.ontoggle=()=>list.open?folds.add(k):folds.delete(k);
+  return $('div','ms',$('div','',link(e.title,`https://github.com/${e.project}/issues/${+e.ref}`),$('b','',n+'%')),meter(n),
+    $('div','soft',`${here(e)}: ${e.done} of ${e.total} parts closed`+(up?`. Part of ${up.title}`:'')),
+    e.done==e.total?$('div','','Finished: close it if nothing is left'):null,open.length?list:null)}
+
+// What `/work hands-off` settled for you is a label on GitHub, so this is only a link to it.
+const decided=(d,p)=>runnersFor(d,p).some(r=>(r.hands_off||[]).some(x=>same(x,p)))?$('div','soft',link('Decisions taken for you',`https://github.com/${p}/issues?q=label%3Aauto-decided`)):null;
+function projectHead(d,p,now){
+  const g=(Object.entries(d.github).find(([x])=>same(x,p))||[])[1],e=$('div','row',$('h2','',toggle(laneKey({id:p}),short(p))));
+  const spent=sumCost((d.costs||[]).filter(r=>same(r.project,p))),total=spent?$('div','soft','Last 30 days: '+costText(spent)):null;
+  if(!g){e.append($('div','soft','Not in the hub’s project list, so live agents only'),...[total,offButton(d,p)].filter(Boolean));return e}
+  const n=g.issues&&pct(g.issues.closed,g.issues.open);
+  const eps=epicsOf(d,p);
+  if(n!=null)e.append(button('prog','ms'+p,()=>{milestonesOf=p;milestones();by('dlg').showModal()},$('b','',n+'% complete'),' ',$('u','',eps.length?plural(eps.length,'epic')+' and milestones':'Milestones'),meter(n)),$('div','soft',`${g.issues.closed} of ${g.issues.closed+g.issues.open} issues closed`));
+  if(total)e.append(total);
+  e.append(...[startButton(d,p),abandoned(d,p).length?claimsButton(d,p,'head'):null].filter(Boolean),...launched(d,p,now),...[decided(d,p)].filter(Boolean));
+  if(g.error)e.append($('div','bad','GitHub read failed: '+g.error));
+  e.append($('div','soft',g.at?`Read ${past(now-g.at)}`:'Not read yet'),...[checkButton(d,p,g),offButton(d,p)].filter(Boolean));return e}
+
+// ---- the Machines tab: each one, how busy it is, what it is on and what it may start.
+const machineList=d=>{const names=new Map();
+  for(const n of [...(d.connected||[]).map(m=>m.machine),...(d.runners||[]).map(r=>r.machine),...d.sessions.map(s=>s.machine),...d.agents.filter(a=>!a.ended).map(a=>a.machine)])if(n&&!names.has(n.toLowerCase()))names.set(n.toLowerCase(),n);
+  return [...names.values()].sort((a,b)=>a.localeCompare(b))};
+const newer=(a,b)=>{const x=a.split('.').map(Number),y=b.split('.').map(Number);for(let i=0;i<3;i++)if(x[i]!=y[i])return x[i]>y[i];return false};
+const QUIET=900; // seconds of silence after which a session or agent is no longer counted as at work
+function machinePanels(d,sw){
+  const now=d.now,newest=(d.runners||[]).map(r=>r.version).filter(Boolean).reduce((a,b)=>!a||newer(b,a)?b:a,null);
+  const agentLine=a=>$('div','job',a.ref?ghLink(a.project,a.kind,a.ref):null,` ${a.name?a.name.split(' ').slice(2).join(' ')||a.name:a.role} `,$('span','soft',a.quiet?`silent for ${ago(now-a.seen)}`:`running ${ago(now-a.started)}`));
+  const list=machineList(d).map(name=>{
+    const r=(d.runners||[]).find(x=>same(x.machine,name)),c=(d.connected||[]).find(x=>same(x.machine,name));
+    const ses=d.sessions.filter(s=>same(s.machine,name)),agents=d.agents.filter(a=>!a.ended&&same(a.machine,name)),atWork=s=>s.state=='working'&&now-s.seen<=QUIET;
+    const listed=ses.filter(atWork).length+agents.filter(a=>!a.quiet).length,n=c?.running??r?.running??listed,unseen=n-listed;
+    const heard=Math.max(0,r?.seen||0,...ses.map(s=>s.seen),...agents.map(a=>a.seen));
+    const state=r?.awake?$('div','soft',$('span','dot'),'Awake, and ready to start work'):r?$('div','bad',`Not answering: last heard from ${past(now-r.seen)}. It may be asleep`):$('div','soft','Starting work from the board is switched off here'+(heard?`. Last heard from ${past(now-heard)}`:''));
+    const mine=s=>s.run?agents.filter(a=>a.run==s.run):[],owned=new Set(ses.flatMap(mine)),busy=s=>atWork(s)||mine(s).length||s.state=='needs you';
+    const line=s=>$('div','job',$('b','',short(s.project)),` ${s.run||'session with no ID'} `,$('span',s.state=='needs you'?'bad':'soft',s.state=='finished'?'finished, you can archive it':s.state=='working'&&!atWork(s)?`silent for ${ago(now-s.seen)}`:s.state),' ',sessionLink(s,'Open session'),...mine(s).map(agentLine));
+    const order=(a,b)=>(b.state=='needs you')-(a.state=='needs you')||b.seen-a.seen,on=ses.filter(busy).sort(order),rest=ses.filter(s=>!busy(s)).sort(order),loose=agents.filter(a=>!owned.has(a));
+    const starts=(d.launches||[]).filter(l=>same(l.machine,name)).slice(0,5);
+    const has=(l,p)=>(l||[]).some(x=>same(x,p));
+    const can=p=>has(r.models,p)&&has(r.hands_off,p)?'with a choice of model, and Decide for me':has(r.models,p)?'with a choice of model. Upgrade its copy here for Decide for me':'in the default way. Upgrade its copy here for a choice of model and Decide for me';
+    return $('article','mc'+(r&&!r.awake?' lost':''),$('h2','',sw(name),name),state,
+      $('p','load'+(n>=BUSY?' busy':''),n>=BUSY?`Busy: ${n} sessions and agents at work`:n?`${plural(n,'session or agent').replace('session or agents','sessions and agents')} at work`:'Nothing running'),
+      unseen>0?$('div','soft',`${unseen} of them in projects taken off the board`):null,
+      ...on.map(line),...loose.map(agentLine),
+      fold('rest '+name,`${plural(rest.length,'open session')} not working`,rest.map(s=>$('li','',line(s)))),
+      ...(r?[$('h3','','Can start work in'),...r.projects.map(p=>$('div','',short(p)+' ',$('span','soft',can(p)+(has(r.merges,p)?'. May merge when you press Merge':'')))),$('div','soft',(r.merges||[]).length?null:'Merging from the board is switched off here, or no project’s copy here is new enough for it.')]:[]),
+      ...(starts.length?[$('h3','','Started from the board lately'),...starts.map(l=>launchLine(l,now,true))]:[]),
+      $('div','soft',$('br'),r?(r.version?`Framework ${r.version}${newer(newest,r.version)?`, behind ${newest}. Update it there with git pull`:''}`:'Framework version unknown: its helper is from before 0.9.0'):null,r&&c?$('br'):null,c?`Connected ${past(now-c.at)} `:'Using the old shared token',c?button('more','cut'+name,()=>disconnect(name),'Disconnect'):null))});
+  if(!list.length)list.push($('p','soft','No machine is connected yet. Run agentboard.py setup on one.'));
+  if(d.shared)list.push($('p','soft','The old shared token still works. Once every machine is connected again, remove it: npx wrangler secret delete HUB_TOKEN, in cloud/.'));
+  return list}
+
+function sessionHead(d,l,sw){
+  const s=d.sessions.find(x=>x.run==l.run),c=l.cards[0]||{},m=s?s.machine:c.machine,x=s||l.cards.find(y=>y.remote)||{};
+  const spent=sumCost((d.costs||[]).filter(r=>r.run==l.run));
+  return $('div','row',$('h2','',toggle(laneKey(l),l.run)),$('div','who',sw(m),m||NOBODY),$('div','soft',s?s.state:'Not heard from live'),spent?$('div','soft','Spent: '+costText(spent)):null,sessionLink(x,'Open session'))}
+
+function milestones(){
+  const p=milestonesOf,g=(Object.entries(last.github).find(([x])=>same(x,p))||[])[1],dlg=by('dlg');if(!g)return;
+  const eps=epicsOf(last,p),t=$('h2','',short(p)+(eps.length?' epics and milestones':' milestones'));t.id='dlgt';
+  const row=(title,c,o,href,note)=>{const n=pct(c,o);return $('div','ms',$('div','',href?link(title,href):$('span','',title),$('b','',n==null?'Empty':n+'%')),meter(n||0),$('div','soft',`${c} closed, ${o} open`+(note||'')))};
+  const list=g.milestones.map(m=>({...m,n:pct(m.closed,m.open)})),of=m=>row(m.title,m.closed,m.open,`https://github.com/${p}/milestone/${+m.number}`,m.due?`, due ${new Date(m.due*1000).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})}`:'');
+  const going=list.filter(m=>m.n!==100).sort((a,b)=>(b.n??-1)-(a.n??-1)),done=list.filter(m=>m.n===100),i=g.issues||{};
+  const old=$('details','',$('summary','',plural(done.length,'finished milestone')),...done.map(of));old.open=folds.has('done');old.ontoggle=()=>old.open?folds.add('done'):folds.delete('done');
+  const top=dlg.scrollTop;
+  keep(()=>dlg.replaceChildren($('div','dh',t,button('chip','close',()=>dlg.close(),'Close')),$('p','soft',i.closed!=null?`${pct(i.closed,i.open)??0}% complete overall: ${i.closed} of ${i.closed+i.open} issues closed. GitHub counts pull requests in a milestone too.`:''),
+    ...(eps.length?[$('h3','','Epics'),...eps.map(e=>epicRow(p,e)),$('h3','','Milestones')]:[]),...going.map(of),...(i.loose_open||i.loose_closed?[row('No milestone',i.loose_closed,i.loose_open)]:[]),...(done.length?[old]:[])));
+  dlg.scrollTop=top}
+by('dlg').onclose=()=>{milestonesOf=startOf=askOf=null};
+by('dlg').onclick=e=>{if(e.target==by('dlg'))by('dlg').close()};
+
+// A redraw must not lose the keyboard's place.
+function keep(change){const k=document.activeElement?.dataset?.key;change();if(k&&document.activeElement==document.body)document.querySelector(`[data-key="${CSS.escape(k)}"]`)?.focus({preventScroll:true})}
+
+// Slide a card from where it was to where it is now, so a change of lane can be seen.
+function glide(grid){const next=new Map(),o=grid.getBoundingClientRect();
+  grid.querySelectorAll('[data-move]').forEach(e=>{const r=e.getBoundingClientRect(),n={x:r.left-o.left,y:r.top-o.top,cell:e.parentElement.dataset.stage.replace(/ \(.*/,'')},w=spots.get(e.dataset.move);next.set(e.dataset.move,n);
+    if(w&&w.cell!=n.cell&&!matchMedia('(prefers-reduced-motion:reduce)').matches)e.animate([{transform:`translate(${w.x-n.x}px,${w.y-n.y}px)`,zIndex:2,position:'relative'},{transform:'none',zIndex:2,position:'relative'}],{duration:900,easing:'ease-in-out'})});
+  spots=next}
+
+// Hidden tabs load once, then do not ask again until you look. A redirect means the sign-in has run out, so load the page again to get the sign-in page.
+async function tick(){if(!document.hidden||!last)try{const r=await fetch('/api/state',{redirect:'manual'});if(r.type=='opaqueredirect')return location.reload();if(!r.ok)throw r.status==503?await r.text():0;draw(await r.json());connecting();if(last.alerts&&!alertsAsked){alertsAsked=true;alertsNow()}}catch(x){by('sum').textContent=typeof x=='string'&&x?x.slice(0,200):'Lost contact with the hub, retrying'}clearTimeout(timer);timer=setTimeout(tick,1000*(last?.every||5))}
+let timer;
+addEventListener('hashchange',()=>{if(last)connecting()});
+document.addEventListener('visibilitychange',()=>{if(!SNAP&&!document.hidden)tick()});
+SNAP?draw(SNAP):tick();
+</script>
+</body>
+</html>
